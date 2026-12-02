@@ -119,6 +119,26 @@ bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by esbuild into
 - Scheduler bookings can take ~15 s and then 500 on a cold call; the client retries that one
   endpoint's 500s. Long ranges are fine everywhere; latency, not a limit, is the cost.
 
+## Multi-session plans
+
+Large changes run as a plan in `docs/plans/`, written with `/jtron9k-write-plan` and executed
+by one parent session with `/jtron9k-run-plan <file>`. Repo specifics the parent and
+sub-sessions need:
+
+- Install: `npm ci`
+- Gate: `npm test` (typechecks, bundles `server/index.cjs`, then runs vitest, which starts the
+  bundle over stdio and a local fake API; about a minute). Run one full gate at a time.
+- One item's tests: `npx vitest run tests/<file>.test.ts` (tests that drive the server need a
+  fresh `npm run build` first).
+- Worktrees: `.claude/worktrees/<branch-with-dashes>`; copy `.env` in, never print it.
+- Handoff notes: `next_steps.md`.
+- Reserved for the parent: `README.md`, `AGENTS.md`, `CLAUDE.md`, `next_steps.md`,
+  `package.json`, `package-lock.json`, `manifest.json`, `src/version.ts`, `scripts/pack.sh`,
+  `scripts/smoke.ts`, and the `INSTRUCTIONS` text in `src/index.ts`.
+- Live checks: GET only, never `web/leads`, at most about 20 requests per sub-session; counts
+  and key names only, no customer data in code, tests, commits, or reports.
+- Never push, merge to the default branch, tag or release without the user's go-ahead.
+
 ## Pointers
 
 - Spec: `docs/vendor/netic-openapi.yaml`. Summary and live findings: `docs/netic-api.md`.

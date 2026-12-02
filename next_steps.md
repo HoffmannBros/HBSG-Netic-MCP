@@ -2,7 +2,7 @@
 
 Handoff state for HBSG-Netic-MCP.
 
-**Last updated:** 2026-11-17 (inbound call-scoring investigated, nothing built; before that: v0.5.0 pushed, tagged, and released: visible columns and
+**Last updated:** 2026-12-02 (Netic spec v1.4.0 received: inbound transcripts, summaries, SMS messages, text status, and SMS consent are in the API, checked live on nash; plan written at `docs/plans/2026-12-02-v0.6.0-spec-1.4.md`, nothing built. Before that, 2026-11-17: inbound call-scoring investigated, nothing built; before that: v0.5.0 pushed, tagged, and released: visible columns and
 warnings, utilization split on a server error, outbound QA scorecards. Smoke passes on all
 four tenants. Not yet installed in Claude Desktop; v0.4.0 is still installed)
 
@@ -78,7 +78,9 @@ Left for later:
 
 ## Next actions, in order
 
-0. Install `dist/hbsg-netic-0.5.0.mcpb` in Claude Desktop over v0.4.0 and try: "average
+0. Run the v0.6.0 plan in a fresh session: `/jtron9k-run-plan docs/plans/2026-12-02-v0.6.0-spec-1.4.md`.
+   It replaces the Drill Down CSV with API transcripts (Netic shipped asks 1 and 3).
+0b. Install `dist/hbsg-netic-0.5.0.mcpb` in Claude Desktop over v0.4.0 and try: "average
    outbound QA score by CSR for NASH last week, and which scorecard items score lowest?"
 1. Try v0.4.0 in Claude Desktop: "classify last week's NASH escalations by what the caller
    wanted" (needs a NASH Calls Drill Down CSV in Downloads).
