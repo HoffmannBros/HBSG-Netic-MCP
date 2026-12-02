@@ -149,6 +149,7 @@ const SPEC_KEYS: Record<Report, (row: Row | undefined, params: QueryParams) => s
   referrer_bookings: () => SPEC.REFERRER_KEYS,
   outbound_calls: () => SPEC.OUTBOUND_KEYS,
   utilization: () => SPEC.UTILIZATION_KEYS,
+  text_messages: () => [], // Not probed here yet; W1-B adds TEXT_MESSAGE_KEYS.
 };
 
 /** MM/dd/yyyy HH:mm -> YYYY-MM-DD, or undefined. */

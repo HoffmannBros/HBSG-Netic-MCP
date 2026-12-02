@@ -1,70 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import fs from "node:fs";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import fsp from "node:fs/promises";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { SCORECARD_ITEM_COLUMNS } from "../src/scorecard.js";
-import { analysisJson } from "./scorecard-fixture.js";
+import { startFakeNetic, startServerAgainst, type FakeNetic, type Seen, type ServerUnderTest } from "./fake-netic.js";
 
 /**
  * Drives the built server's tools end to end against a local fake of the
- * Netic API, so paging, footers, counts, and exports are covered without a
- * real token. NETIC_TEST_BUNDLE points it at another build of the server.
+ * Netic API (tests/fake-netic.ts), so paging, footers, counts, and exports
+ * are covered without a real token. NETIC_TEST_BUNDLE points it at another
+ * build of the server.
  */
-const root = path.resolve(__dirname, "..");
-const bundle = process.env.NETIC_TEST_BUNDLE ?? path.join(root, "server", "index.cjs");
-
-interface Seen {
-  method: string;
-  url: URL;
-  auth: string | undefined;
-}
-
-const seen: Seen[] = [];
-
-/** Utilization rows for every day in startDate..endDate: one group and its two units. */
-function utilizationRows(url: URL): Array<Record<string, unknown>> {
-  const out: Array<Record<string, unknown>> = [];
-  const end = url.searchParams.get("endDate") ?? "";
-  for (let d = url.searchParams.get("startDate") ?? ""; d && d <= end; d = new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)) {
-    out.push(
-      { date: d, type: "group", name: "HVAC Service", businessUnitId: null, groups: [], percentBooked: 99, jobHours: 87.8, shiftHours: 102, nonJobHours: 13.1, availableHours: 88.9, jobs: 37 },
-      { date: d, type: "business_unit", name: "HVAC Maintenance", businessUnitId: 2, groups: ["HVAC Service"], percentBooked: null, jobHours: 48.5, shiftHours: 0, nonJobHours: 0, availableHours: 0, jobs: 23 },
-      { date: d, type: "business_unit", name: "HVAC Service", businessUnitId: 1, groups: ["HVAC Service"], percentBooked: 44, jobHours: 39.3, shiftHours: 102, nonJobHours: 13.1, availableHours: 88.9, jobs: 14 },
-    );
-  }
-  return out;
-}
-
-/** Scheduler sessions: four leads in 2026-09-01..07, one earlier repeat, and two that are not leads. */
-function sessionRows(): Array<Record<string, unknown>> {
-  const base = { status: "abandoned", customer_name: "", customer_phone_number: "", street_address: "", zip_code: "", job_type: "", utm_source: "", booked_job_id: "" };
-  return [
-    { ...base, id: "sA", session_created_at: "2026-09-01 08:00:00", last_step: "schedule", customer_name: "A", customer_phone_number: "555-555-0100", job_type: "AC Repair", utm_source: "google" },
-    { ...base, id: "sB", session_created_at: "2026-09-02 10:00:00", last_step: "customer", customer_name: "B", customer_phone_number: "3145550111", job_type: "Drain" },
-    { ...base, id: "sC", session_created_at: "2026-09-03 11:00:00", status: "completed", last_step: "booked", customer_name: "B", customer_phone_number: "(314) 555-0111", job_type: "Drain", booked_job_id: "J1" },
-    { ...base, id: "sD", session_created_at: "2026-09-04 12:00:00", last_step: "confirmation", customer_name: "D", street_address: "1 Main St", zip_code: "63101", job_type: "AC Repair" },
-    { ...base, id: "sE", session_created_at: "2026-09-05 12:00:00", last_step: "issue" },
-    { ...base, id: "sF", session_created_at: "2026-08-20 09:00:00", last_step: "details", customer_name: "B", customer_phone_number: "3145550111" },
-    { ...base, id: "sG", session_created_at: "2026-09-06 09:00:00", status: "completed", last_step: "booked", customer_name: "G" },
-  ];
-}
-
-/** Inbound calls on 2026-09-10, matched by the transcript fixture below. i1 and i2 share phone and minute. */
-function transcriptCallRows(): Array<Record<string, unknown>> {
-  const base = { tenant: "Hoffmann STL", trade: "HVAC", reason: "r", subReason: "s" };
-  return [
-    { ...base, id: "i0", phoneNumber: "+15555550101", date: "09/10/2026 08:00", category: "Booked", serviceTitanCallId: "9001", callDurationTotal: "1:00" },
-    { ...base, id: "i1", phoneNumber: "+15555550102", date: "09/10/2026 09:00", category: "Handled", serviceTitanCallId: "9002", callDurationTotal: "2:00" },
-    { ...base, id: "i2", phoneNumber: "+15555550102", date: "09/10/2026 09:00", category: "Transferred", serviceTitanCallId: "9003", callDurationTotal: "0:30" },
-    { ...base, id: "i3", phoneNumber: "+15555550104", date: "09/10/2026 10:00", category: "Handled", serviceTitanCallId: "9004", callDurationTotal: "0:05" },
-    { ...base, id: "i4", phoneNumber: "+15555550105", date: "09/10/2026 11:00", category: "Handled", serviceTitanCallId: "9005", callDurationTotal: "1:00" },
-  ];
-}
 
 /** A synthetic Calls Drill Down export: quoted multi-line transcripts, a blank one, and no row for i4. */
 const TRANSCRIPT_CSV = [
@@ -76,106 +23,36 @@ const TRANSCRIPT_CSV = [
   "",
 ].join("\r\n");
 
-function rowsFor(pathname: string, url?: URL): Array<Record<string, unknown>> {
-  if (pathname.endsWith("/scheduler/sessions")) return sessionRows();
-  if (pathname.endsWith("/interactions") && url?.searchParams.get("createdOnOrAfter") === "2026-09-10") return transcriptCallRows();
-  if (pathname.endsWith("/interactions")) {
-    return Array.from({ length: 1234 }, (_, i) => ({
-      id: `i${i}`,
-      tenant: "Hoffmann STL",
-      date: "09/01/2026 09:42",
-      category: i % 4 === 0 ? "Booked" : "Not Booked",
-      leadSource: i % 2 === 0 ? "google-lsa" : null,
-      phoneNumber: "+15555550100",
-      trade: "HVAC",
-      reason: "r",
-    }));
-  }
-  if (pathname.endsWith("/calls/outbound")) {
-    // Invented CSR calls: no scorecard, two scored calls, and a malformed analysis. Values are strings, as the API sends them.
-    const base = { call_type: "", call_reason: "", job_id: "", call_duration_seconds: "" };
-    return [
-      { ...base, id: "c1", call_placed_at: "2026-09-01T09:00:00-05:00", agent_name: "A", agent_id: "11", service_titan_call_id: "801", summary: "s", transcript: "very long transcript", analysis: "" },
-      {
-        ...base,
-        id: "c2",
-        call_placed_at: "2026-09-02T10:00:00-05:00",
-        agent_name: "Agent Two",
-        agent_id: "22",
-        service_titan_call_id: "802",
-        call_duration_seconds: "120",
-        summary: "s",
-        transcript: "Customer: Hello?\nCXR: Hi, this call is recorded. Calling about your furnace tune up.\nCustomer: Please book the tune up.",
-        analysis: analysisJson({ score: 0.4, flagged: true, decision: 0.2 }),
-      },
-      {
-        ...base,
-        id: "c3",
-        call_placed_at: "2026-09-03T11:00:00-05:00",
-        agent_name: "Agent Two",
-        agent_id: "22",
-        service_titan_call_id: "803",
-        call_duration_seconds: "60",
-        summary: "s",
-        transcript: "Customer: Who is this?\nCXR: Checking on your water heater estimate.\nCustomer: Not interested.",
-        analysis: analysisJson({ score: 0.8, flagged: false, decision: 0.6 }),
-      },
-      { ...base, id: "c4", call_placed_at: "2026-09-04T12:00:00-05:00", agent_name: "Agent Three", agent_id: "33", service_titan_call_id: "804", summary: "s", transcript: "", analysis: "{malformed" },
-    ];
-  }
-  return [{ id: "r1", booked_at: "2026-09-01", referrer_email: "x@example.test", status: "Booked" }];
-}
-
-let server: http.Server;
+let fake: FakeNetic;
+let server: ServerUnderTest;
 let client: Client;
+let seen: Seen[];
 let outDir: string;
 let transcriptDir: string;
 
 beforeAll(async () => {
-  if (!fs.existsSync(bundle)) throw new Error(`Build first: ${bundle} is missing (npm run build).`);
-  server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    seen.push({ method: req.method ?? "", url, auth: req.headers.authorization });
-    const utilization = url.pathname.endsWith("/utilization");
-    const all = utilization ? utilizationRows(url) : rowsFor(url.pathname, url);
-    const page = Number(url.searchParams.get("page") ?? 1);
-    const pageSize = Number(url.searchParams.get("pageSize") ?? 100);
-    const data = all.slice((page - 1) * pageSize, page * pageSize);
-    const totalPages = Math.max(1, Math.ceil(all.length / pageSize));
-    res.setHeader("content-type", "application/json");
-    const extras = utilization
-      ? { timeZone: "America/Denver", snapshotAt: url.searchParams.get("snapshotDate") ? `${url.searchParams.get("snapshotDate")}T23:59:59.999-06:00` : null }
-      : {};
-    res.end(JSON.stringify({ data, pagination: { page, pageSize, totalRecords: all.length, totalPages, hasMore: page < totalPages }, ...extras }));
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
+  fake = await startFakeNetic();
+  seen = fake.seen;
   outDir = await fsp.mkdtemp(path.join(os.tmpdir(), "netic-tools-"));
   transcriptDir = await fsp.mkdtemp(path.join(os.tmpdir(), "netic-transcripts-"));
   await fsp.writeFile(path.join(transcriptDir, "drilldown_export_2026-09-10.csv"), TRANSCRIPT_CSV);
   await fsp.writeFile(path.join(transcriptDir, "drilldown_export_2026-09-11.csv"), "Tenant,Phone Number,Date\r\nHoffmann STL,+1,09/10/2026 08:00\r\n");
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [bundle],
-    env: {
-      PATH: process.env.PATH ?? "",
-      HOME: process.env.HOME ?? "",
-      NETIC_BASE_URL: `http://127.0.0.1:${port}`,
+  server = await startServerAgainst(
+    fake,
+    {
       NETIC_TENANTS: "stl",
       NETIC_TENANT_STL_TOKEN: "fake-stl-token",
       NETIC_OUTPUT_DIR: outDir,
       NETIC_TRANSCRIPT_DIR: transcriptDir,
     },
-    cwd: root,
-    stderr: "pipe",
-  });
-  client = new Client({ name: "tools-test", version: "0.0.0" });
-  await client.connect(transport);
+    "tools-test",
+  );
+  client = server.client;
 });
 
 afterAll(async () => {
-  await client?.close();
-  await new Promise<void>((resolve) => server?.close(() => resolve()));
+  await server?.close();
+  await fake?.close();
   if (outDir) await fsp.rm(outDir, { recursive: true, force: true });
   if (transcriptDir) await fsp.rm(transcriptDir, { recursive: true, force: true });
 });
