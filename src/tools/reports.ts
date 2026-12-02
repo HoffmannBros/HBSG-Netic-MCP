@@ -15,7 +15,7 @@ import {
   fieldsArg,
   guarded,
   modalityArg,
-  reportParams,
+  reportRequest,
   snapshotDateArg,
   snapshotTimeArg,
   startArg,
@@ -35,8 +35,9 @@ const pageSizeArg = z.number().int().min(1).max(5000).optional().describe("Rows 
 
 interface CommonArgs {
   tenant: string;
-  start: string;
-  end: string;
+  /** Optional only on text messages, where sent_at_or_after and sent_before can replace them. */
+  start?: string | undefined;
+  end?: string | undefined;
   fields?: string[] | undefined;
   where?: Where | undefined;
   max_rows: number;
@@ -44,32 +45,43 @@ interface CommonArgs {
   page_size?: number | undefined;
   modality?: Modality | undefined;
   agent_ids?: Array<string | number> | undefined;
-  include_transcript?: boolean | undefined;
+  /** Outbound calls: a boolean. Interactions: none, ai, or all. */
+  include_transcript?: boolean | "none" | "ai" | "all" | undefined;
+  include_summary?: boolean | undefined;
+  activity_since?: string | undefined;
   include_scorecard?: boolean | undefined;
   snapshot_date?: string | undefined;
   snapshot_time?: string | undefined;
+  sent_at_or_after?: string | undefined;
+  sent_before?: string | undefined;
 }
+
+/** Interaction columns the API adds only when asked, shown inline after the defaults when present. */
+const ASKED_INTERACTION_COLUMNS = ["transcript", "postTransferTranscript", "callSummary", "callSummaryIncludesHumanLeg", "callSummaryUpdatedAt"];
 
 async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extraFilter?: (row: Row) => boolean) {
   const client = ctx.clientFor(args.tenant);
   const info = REPORT_INFO[report];
-  const params = reportParams(report, args);
-  const scan = new RowScan(report, { where: args.where, extra: extraFilter, watch: args.fields });
+  const transcript = typeof args.include_transcript === "string" && args.include_transcript !== "none" ? args.include_transcript : undefined;
   const before = client.requestCount;
+  const req = await reportRequest(client, report, { ...args, transcript, summary: args.include_summary, activity_since: args.activity_since });
+  const params = req.params;
+  const scan = new RowScan(report, { where: args.where, extra: extraFilter, watch: args.fields });
   const result =
     args.page !== undefined
-      ? await singleRangePage(client, report, params, args.start, args.end, args.page, args.page_size ?? 100, scan.filter)
-      : await walkRange(client, report, params, args.start, args.end, {
+      ? await singleRangePage(client, report, params, req.walkStart, req.walkEnd, args.page, args.page_size ?? 100, scan.filter)
+      : await walkRange(client, report, params, req.walkStart, req.walkEnd, {
           pageSize: Math.min(5000, Math.max(args.max_rows, 100)),
           maxRows: args.max_rows,
           filter: scan.filter,
         });
   const apiCalls = client.requestCount - before;
   const scored = args.include_scorecard ? result.rows.map((r) => ({ ...r, qa_items: scorecardItems(r.analysis) })) : result.rows;
-  const stripped = stripTranscripts(scored, report, args.include_transcript ?? false);
+  const stripped = stripTranscripts(scored, report, args.include_transcript === true);
   const rows = report === "utilization" ? withBoardCell(stripped) : stripped;
   const picked = inlineColumns(rows, report, args.fields);
-  const columns = args.include_scorecard && !args.fields ? [...picked.columns, "qa_items"] : picked.columns;
+  const asked = report === "interactions" && !args.fields ? ASKED_INTERACTION_COLUMNS.filter((c) => picked.available.includes(c) && !picked.columns.includes(c)) : [];
+  const columns = [...picked.columns, ...asked, ...(args.include_scorecard && !args.fields ? ["qa_items"] : [])];
   // When where kept nothing, the scanned rows still say which columns exist.
   const available = rows.length > 0 ? picked.available : scan.columns();
   const notes = report === "utilization" ? utilizationNotes(result.extras) : [];
@@ -83,7 +95,7 @@ async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extr
   if (!args.fields && rows.length > 0 && available.length > columns.length) {
     lines.push(`Showing ${columns.length} of ${available.length} columns. All columns: ${available.join(", ")}. Pass fields to choose.`);
   }
-  if (report === "outbound_calls" && !args.include_transcript) {
+  if (report === "outbound_calls" && args.include_transcript !== true) {
     lines.push("Transcripts omitted; pass include_transcript=true to include them (large).");
   }
   for (const w of warnings) lines.push(`Warning: ${w}`);
@@ -91,8 +103,9 @@ async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extr
     footer({
       tenant: client.tenant,
       label: info.label,
-      start: args.start,
-      end: args.end,
+      start: args.start ?? "",
+      end: args.end ?? "",
+      range: req.range,
       returned: rows.length,
       totalRecords: result.totalRecords,
       hasMore: result.hasMore,
@@ -113,6 +126,7 @@ async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extr
     report,
     start: args.start,
     end: args.end,
+    ...(req.window ?? {}),
     ...result.extras,
     returned: rows.length,
     totalRecords: result.totalRecords,
@@ -168,12 +182,59 @@ export function registerReportTools(server: McpServer, ctx: AppContext): void {
     {
       title: "Get Netic inbound interactions",
       description:
-        "Inbound interactions handled by Netic for one modality: calls, inbound texts, or recapture texts. One row per interaction with phone, date (MM/dd/yyyy HH:mm local), leadStatus, category (e.g. Booked), reason, trade, workType, triagedJobType, leadSource, click ids and UTMs, and ServiceTitan call and campaign ids." +
+        "Inbound interactions handled by Netic for one modality: calls, inbound texts, or recapture texts. One row per interaction with phone, date (MM/dd/yyyy HH:mm local), leadStatus, category (e.g. Booked), reason, trade, workType, triagedJobType, leadSource, click ids and UTMs, and ServiceTitan call and campaign ids. " +
+        "Text rows also carry textStatus, stoppedReason, lastActivityAt, and the last Netic, team, and customer message times. " +
+        "include_transcript=ai adds transcript (the AI conversation; Agent:/User: lines on calls); all also adds postTransferTranscript (the team's leg after a live transfer). Transcripts are very large: keep max_rows small (10 to 50), and Netic pages them 100 rows at a time. " +
+        "include_summary=true adds callSummary, callSummaryIncludesHumanLeg, and callSummaryUpdatedAt (calls; summaries exist only from about 2026-11-18). " +
+        "activity_since (text modalities only) keeps conversations with any message at or after that instant; the date range is then still the creation window, at most 45 days. " +
+        "To read or search many transcripts use netic_search_call_transcripts or netic_get_call_transcripts." +
         SUFFIX,
-      inputSchema: { ...base, modality: modalityArg },
+      inputSchema: {
+        ...base,
+        modality: modalityArg,
+        include_transcript: z
+          .enum(["none", "ai", "all"])
+          .default("none")
+          .describe("none (default), ai (the AI conversation as transcript), or all (also postTransferTranscript, the team's leg after a transfer). Large: keep max_rows small."),
+        include_summary: z.boolean().default(false).describe("Add callSummary, callSummaryIncludesHumanLeg, and callSummaryUpdatedAt. Default false."),
+        activity_since: z
+          .string()
+          .optional()
+          .describe("inbound_text and recapture_text only: keep conversations with activity at or after this ISO 8601 instant with an offset or Z, e.g. 2026-11-20T15:00:00-06:00. The start..end creation window may then span at most 45 days."),
+      },
       annotations: READ_ONLY,
     },
     guarded(async (args) => runReport(ctx, "interactions", args)),
+  );
+
+  server.registerTool(
+    "netic_get_text_messages",
+    {
+      title: "Get Netic SMS messages",
+      description:
+        "One row per SMS message, sent or received, across Netic text conversations: sent_at, sender, agent_name, customer_phone, assistant_phone, and interaction_id (the inbound text interaction it belongs to). " +
+        "sender is customer (the customer wrote it), ai (Netic sent it, including automated and campaign sends), or human_agent (a team member replied; agent_name says who). Test conversations are excluded. " +
+        'Filter with where, e.g. {"sender":"human_agent"}. For counts (e.g. messages by sender and agent_name) use netic_count report=text_messages; for every row use netic_export report=text_messages. ' +
+        "start and end are YYYY-MM-DD, both inclusive, in the tenant's local time; they are sent as the half-open window from local midnight of start to local midnight after end. sent_at_or_after and sent_before (ISO 8601 with an offset or Z) replace either bound. " +
+        "Auto-pages up to max_rows; the footer shows rows returned of totalRecords and hasMore. The result lists availableColumns and warnings: read warnings before trusting the rows.",
+      inputSchema: {
+        tenant: tenantArg(ctx),
+        start: startArg.optional().describe("Start date, YYYY-MM-DD, inclusive, tenant local time. Required unless sent_at_or_after is given."),
+        end: endArg.optional().describe("End date, YYYY-MM-DD, INCLUSIVE, tenant local time; for one day, end = start. Required unless sent_before is given."),
+        sent_at_or_after: z
+          .string()
+          .optional()
+          .describe("Instead of start: messages sent at or after this ISO 8601 instant with an offset or Z, e.g. 2026-11-01T08:00:00-05:00."),
+        sent_before: z.string().optional().describe("Instead of end: messages sent before this ISO 8601 instant (exclusive), with an offset or Z."),
+        fields: fieldsArg,
+        where: whereArg,
+        max_rows: maxRowsArg,
+        page: pageArg,
+        page_size: pageSizeArg,
+      },
+      annotations: READ_ONLY,
+    },
+    guarded(async (args) => runReport(ctx, "text_messages", args)),
   );
 
   server.registerTool(

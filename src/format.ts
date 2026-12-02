@@ -42,6 +42,11 @@ export interface FooterInfo {
   moreHint?: string | undefined;
   /** Extra facts for the end of the footer, e.g. timezone and snapshot. */
   notes?: string[] | undefined;
+  /**
+   * The window actually requested, when it is not the inclusive local dates
+   * (text messages: a half-open timestamp window). Replaces the date range text.
+   */
+  range?: string | undefined;
 }
 
 /**
@@ -54,7 +59,8 @@ export function footer(f: FooterInfo): string {
     : `${f.returned} of ${f.totalRecords} row(s)`;
   const more = f.hasMore ? `hasMore: true${f.moreHint ? `. ${f.moreHint}` : ""}` : "hasMore: false";
   const notes = f.notes && f.notes.length > 0 ? ` · ${f.notes.join(" · ")}` : "";
-  return `---\ntenant ${f.tenant} · ${f.label} · ${f.start} to ${f.end} (both inclusive, tenant local time) · ${rows} · ${more} · ${f.apiCalls} API call(s)${notes}`;
+  const range = f.range ?? `${f.start} to ${f.end} (both inclusive, tenant local time)`;
+  return `---\ntenant ${f.tenant} · ${f.label} · ${range} · ${rows} · ${more} · ${f.apiCalls} API call(s)${notes}`;
 }
 
 export function textResult(text: string, structured?: Record<string, unknown>): CallToolResult {
