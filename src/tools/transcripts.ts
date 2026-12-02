@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { GroupCounter } from "../aggregate.js";
-import { NeticRequestError, type NeticClient, type Row } from "../client.js";
+import { NeticRequestError, type NeticClient, type QueryParams, type Row } from "../client.js";
 import { expandPathTokens } from "../config.js";
 import type { AppContext } from "../context.js";
 import { footer, textResult } from "../format.js";
@@ -9,18 +9,20 @@ import { neticTenantName } from "../leads.js";
 import { walkRange } from "../paging.js";
 import { RowScan, columnWarnings, project, type ColumnSource, type Where } from "../rows.js";
 import {
-  EXPORT_HOWTO,
   INBOUND_SPEAKERS,
   OUTBOUND_SPEAKERS,
+  TEXT_SPEAKERS,
   TranscriptSourceError,
   apiStats,
   apiTranscript,
   attachTranscripts,
   buildMatcher,
   findDrilldownCsv,
+  hasTranscript,
   joinNotes,
   loadDrilldown,
-  searchable,
+  postTransferText,
+  searchableRow,
   seededShuffle,
   snippets,
   truncate,
@@ -30,7 +32,11 @@ import {
 import { READ_ONLY, agentIdsArg, endArg, guarded, reportParams, startArg, tenantArg, whereArg } from "./common.js";
 
 const LABEL = "inbound AI call transcripts";
+const SUMMARY_LABEL = "inbound AI call summaries";
 const OUTBOUND_LABEL = "outbound CSR call transcripts";
+
+/** First local day with call summaries (live 2026-12-02: first summary 2026-11-18T06:36, none in October or 11-01 to 11-15). */
+export const SUMMARIES_SINCE = "2026-11-18";
 
 /** Call metadata shown beside a transcript or snippet. */
 export const CALL_COLUMNS = [
@@ -48,6 +54,20 @@ export const CALL_COLUMNS = [
   "transferredTo",
   "postTransferOutcome",
   "serviceTitanCallId",
+] as const;
+
+/** Text conversation metadata shown beside a transcript or snippet. */
+export const TEXT_COLUMNS = [
+  "id",
+  "date",
+  "phoneNumber",
+  "category",
+  "reason",
+  "subReason",
+  "textStatus",
+  "stoppedReason",
+  "jobId",
+  "lastActivityAt",
 ] as const;
 
 /** The same for outbound CSR calls, including the derived scorecard columns. */
@@ -70,17 +90,24 @@ export const csvPathArg = z
   .string()
   .optional()
   .describe(
-    "Path to a Calls Drill Down CSV from the Netic dashboard. Omit to use the newest drilldown_export*.csv for this tenant in the transcript folder (default Downloads). Supports ${HOME}, ${DOWNLOADS}, and the like.",
+    "Fallback only: a Calls Drill Down CSV from the Netic dashboard to read transcripts from instead of the API. Omit it; the API supplies transcripts, and the newest drilldown_export*.csv for this tenant in the transcript folder (default Downloads) is read only when the API returns none. Supports ${HOME}, ${DOWNLOADS}, and the like.",
   );
 
 const sourceArg = z
-  .enum(["inbound", "outbound"])
+  .enum(["inbound", "outbound", "text"])
   .default("inbound")
   .describe(
-    "inbound (default): calls to the Netic AI agent, transcripts from the Calls Drill Down CSV, speakers Agent and User. outbound: human CSR calls placed from ServiceTitan, transcripts straight from the API, speakers CXR (the CSR) and Customer; no CSV needed.",
+    "inbound (default): calls to the Netic AI agent; speakers Agent (the AI) and User (the caller), plus the team's leg after a live transfer (postTransferTranscript, Speaker N turns). " +
+      "text: text conversations with the Netic AI (modality inbound_text by default, or recapture_text); speakers Agent, User, and Human agent (the team). " +
+      "outbound: human CSR calls placed from ServiceTitan; speakers CXR (the CSR) and Customer. All come from the API.",
   );
 
-type Source = "inbound" | "outbound";
+const modalityArg = z
+  .enum(["inbound_text", "recapture_text"])
+  .optional()
+  .describe("source=text only: inbound_text (default, customers who texted in) or recapture_text (Netic texting back missed callers and abandoned leads).");
+
+type Source = "inbound" | "outbound" | "text";
 
 export interface CallsWithTranscripts {
   client: NeticClient;
@@ -97,6 +124,8 @@ interface CallSet extends CallsWithTranscripts {
   speakers: SpeakerLabels;
   /** Columns of every scanned call, for unknown-column warnings. */
   scan: ColumnSource;
+  /** Footer notes on where the text came from. */
+  notes: string[];
   meta(row: Row): Row;
   heading(row: Row): string;
   /** Whether an id from the caller names this call. */
@@ -104,19 +133,34 @@ interface CallSet extends CallsWithTranscripts {
 }
 
 /**
- * Attach transcripts to interaction rows already fetched: the API's own
- * field if Netic ever sends one, else the Calls Drill Down CSV. Refuses a
- * CSV for another tenant.
+ * Attach transcripts to interaction rows already fetched. A transcript the
+ * API sent (include_transcript=ai|all) wins; the Calls Drill Down CSV is read
+ * only when no row has one: `csvPath` if given, else the newest export for
+ * the tenant in the transcript folder. Refuses a CSV for another tenant.
  */
 export async function withTranscripts(ctx: AppContext, client: NeticClient, rows: Row[], csvPath: string | undefined): Promise<{ rows: Row[]; stats: JoinStats }> {
   if (rows.length === 0 || rows.some((r) => apiTranscript(r) !== undefined)) return attachTranscripts(rows, undefined);
   const tenantName = typeof rows[0]!.tenant === "string" && rows[0]!.tenant ? rows[0]!.tenant : neticTenantName(client.tenant);
-  const file = csvPath ? expandPathTokens(csvPath) : await findDrilldownCsv(ctx.config.transcriptDir, tenantName);
+  let file: string;
+  if (csvPath) {
+    file = expandPathTokens(csvPath);
+  } else {
+    try {
+      file = await findDrilldownCsv(ctx.config.transcriptDir, tenantName);
+    } catch (err) {
+      if (err instanceof TranscriptSourceError) {
+        throw new TranscriptSourceError(`The API returned no transcript for any of the ${rows.length} call(s) in this range, and there is no CSV fallback. ${err.message}`);
+      }
+      throw err;
+    }
+  }
   const drilldown = await loadDrilldown(file);
   if (drilldown.tenant.trim().toLowerCase() !== tenantName.trim().toLowerCase()) {
     throw new TranscriptSourceError(`${file} is a ${drilldown.tenant} export, but tenant ${client.tenant} is ${tenantName}. Export the Calls Drill Down for ${tenantName}.`);
   }
-  return attachTranscripts(rows, drilldown);
+  const joined = attachTranscripts(rows, drilldown);
+  joined.stats.csvReason = csvPath ? "csv_path" : "no_api_transcripts";
+  return joined;
 }
 
 interface CollectArgs {
@@ -126,31 +170,48 @@ interface CollectArgs {
   where?: Where | undefined;
   csv_path?: string | undefined;
   source?: Source | undefined;
+  modality?: "inbound_text" | "recapture_text" | undefined;
   agent_ids?: Array<string | number> | undefined;
   group_by?: string[] | undefined;
+  summaries_only?: boolean | undefined;
+}
+
+const WALK = { pageSize: 5000, maxRows: 1_000_000 } as const;
+
+/** Notes for a summaries-only fetch: coverage, and the start date summaries exist from. */
+export function summaryNotes(rows: Row[], start: string): string[] {
+  const without = rows.filter((r) => typeof r.callSummary !== "string" || r.callSummary.trim() === "").length;
+  const notes = [`call summaries from the API on ${rows.length - without} of ${rows.length} call(s)`];
+  if (start < SUMMARIES_SINCE) {
+    notes.push(`Netic call summaries start ${SUMMARIES_SINCE}; calls before then have none (${without} of ${rows.length} call(s) in this range have no summary)`);
+  }
+  return notes;
 }
 
 /**
- * Every call of the source in the range (optionally filtered), with
- * transcripts in `transcript`: inbound joined from the Drill Down CSV,
- * outbound as the API sent them.
+ * Every call (or text conversation) of the source in the range, optionally
+ * filtered, with transcripts in `transcript`: inbound calls and texts from the
+ * API (include_transcript=all; inbound calls fall back to the Drill Down CSV
+ * when the API sends none or csv_path is given), outbound as the API sent them.
+ * With summaries_only, inbound calls carry callSummary instead.
  */
 async function collectCalls(ctx: AppContext, args: CollectArgs): Promise<CallSet> {
   const client = ctx.clientFor(args.tenant);
   const source = args.source ?? "inbound";
   const before = client.requestCount;
+  if (args.modality && source !== "text") throw new NeticRequestError("modality applies only to source=text.");
+  if (args.summaries_only && source !== "inbound") throw new NeticRequestError("summaries_only applies only to source=inbound (Netic summarizes inbound AI calls).");
+  if (args.agent_ids && source !== "outbound") throw new NeticRequestError("agent_ids applies only to source=outbound.");
   if (source === "outbound") {
     if (args.csv_path) throw new NeticRequestError("csv_path applies only to source=inbound; outbound transcripts come from the API.");
     const scan = new RowScan("outbound_calls", { where: args.where, watch: args.group_by });
-    const walked = await walkRange(client, "outbound_calls", reportParams("outbound_calls", args), args.start, args.end, {
-      pageSize: 5000,
-      maxRows: 1_000_000,
-      filter: scan.filter,
-    });
+    const walked = await walkRange(client, "outbound_calls", reportParams("outbound_calls", args), args.start, args.end, { ...WALK, filter: scan.filter });
+    const stats = apiStats(walked.rows);
     return {
       client,
       rows: walked.rows,
-      stats: apiStats(walked.rows),
+      stats,
+      notes: joinNotes(stats),
       totalRecords: walked.totalRecords,
       scanned: walked.scanned,
       hasMore: walked.hasMore,
@@ -163,28 +224,67 @@ async function collectCalls(ctx: AppContext, args: CollectArgs): Promise<CallSet
       idOf: (r) => [String(r.id ?? ""), String(r.service_titan_call_id ?? "")],
     };
   }
-  if (args.agent_ids) throw new NeticRequestError("agent_ids applies only to source=outbound.");
   const scan = new RowScan("interactions", { where: args.where, watch: args.group_by });
-  const walked = await walkRange(client, "interactions", { modality: "call", createdOnOrAfter: args.start, createdBefore: args.end }, args.start, args.end, {
-    pageSize: 5000,
-    maxRows: 1_000_000,
-    filter: scan.filter,
-  });
+  const dates = { createdOnOrAfter: args.start, createdBefore: args.end };
+  if (source === "text") {
+    if (args.csv_path) throw new NeticRequestError("csv_path applies only to source=inbound calls; text transcripts come from the API.");
+    const modality = args.modality ?? "inbound_text";
+    const walked = await walkRange(client, "interactions", { modality, ...dates, include_transcript: "all" }, args.start, args.end, { ...WALK, filter: scan.filter });
+    const joined = attachTranscripts(walked.rows, undefined);
+    return {
+      client,
+      rows: joined.rows,
+      stats: joined.stats,
+      notes: joinNotes(joined.stats, "conversation"),
+      totalRecords: walked.totalRecords,
+      scanned: walked.scanned,
+      hasMore: walked.hasMore,
+      apiCalls: client.requestCount - before,
+      label: modality === "recapture_text" ? "recapture text conversation transcripts" : "inbound text conversation transcripts",
+      speakers: TEXT_SPEAKERS,
+      scan,
+      meta: (row) => project(row, [...TEXT_COLUMNS]),
+      heading: (r) => `${r.date} · ${r.category} · ${r.reason} / ${r.subReason} · ${r.textStatus ?? "no status"} · id ${r.id}`,
+      idOf: (r) => [String(r.id ?? "")],
+    };
+  }
+  const common = {
+    client,
+    scan,
+    speakers: INBOUND_SPEAKERS,
+    meta: (row: Row) => project(row, [...CALL_COLUMNS]),
+    heading: (r: Row) => `${r.date} · ${r.category} · ${r.reason} / ${r.subReason} · id ${r.id}`,
+    idOf: (r: Row) => [String(r.id ?? ""), String(r.serviceTitanCallId ?? "")],
+  };
+  if (args.summaries_only) {
+    if (args.csv_path) throw new NeticRequestError("csv_path does not apply with summaries_only; summaries come from the API.");
+    const walked = await walkRange(client, "interactions", { modality: "call", ...dates, include_summary: "true" }, args.start, args.end, { ...WALK, filter: scan.filter });
+    return {
+      ...common,
+      rows: walked.rows,
+      stats: apiStats([]),
+      notes: summaryNotes(walked.rows, args.start),
+      totalRecords: walked.totalRecords,
+      scanned: walked.scanned,
+      hasMore: walked.hasMore,
+      apiCalls: client.requestCount - before,
+      label: SUMMARY_LABEL,
+    };
+  }
+  // An explicit csv_path means "read this CSV": skip the API transcripts (and their 100-row pages).
+  const params: QueryParams = { modality: "call", ...dates, ...(args.csv_path ? {} : { include_transcript: "all" }) };
+  const walked = await walkRange(client, "interactions", params, args.start, args.end, { ...WALK, filter: scan.filter });
   const joined = await withTranscripts(ctx, client, walked.rows, args.csv_path);
   return {
-    client,
+    ...common,
     rows: joined.rows,
     stats: joined.stats,
+    notes: joinNotes(joined.stats),
     totalRecords: walked.totalRecords,
     scanned: walked.scanned,
     hasMore: walked.hasMore,
     apiCalls: client.requestCount - before,
     label: LABEL,
-    speakers: INBOUND_SPEAKERS,
-    scan,
-    meta: (row) => project(row, [...CALL_COLUMNS]),
-    heading: (r) => `${r.date} · ${r.category} · ${r.reason} / ${r.subReason} · id ${r.id}`,
-    idOf: (r) => [String(r.id ?? ""), String(r.serviceTitanCallId ?? "")],
   };
 }
 
@@ -195,9 +295,9 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
       title: "Search Netic call transcripts",
       description:
         "Search what was said on calls, and count the matching calls by any call column. Returns the number of matching calls, grouped counts over every match, and up to max_results calls with their outcome columns and short snippets around each hit. Use it for \"how many calls mention X, by outcome\" and for finding examples; follow up with netic_get_call_transcripts (by id, same source) to read whole calls. " +
-        "source=inbound (default) searches calls to the Netic AI agent (speaker agent = the AI, user = the caller); group_by takes interaction columns such as category or reason. Inbound transcripts come from the dashboard's Calls Drill Down CSV until Netic adds them to the API: " +
-        EXPORT_HOWTO +
-        " source=outbound searches human CSR calls placed from ServiceTitan, straight from the API (speaker agent = the CSR, shown as CXR; user = the customer); group_by defaults to agent_name and takes outbound columns including the qa_* scorecard columns, e.g. [\"agent_name\",\"qa_is_flagged\"]. " +
+        "source=inbound (default) searches calls to the Netic AI agent (speaker agent = the AI, user = the caller, team = the team's leg after a live transfer); group_by takes interaction columns such as category or reason. " +
+        "source=text searches text conversations with the Netic AI (modality inbound_text or recapture_text; speaker team = Human agent turns); group_by takes interaction columns such as category or textStatus. " +
+        "source=outbound searches human CSR calls placed from ServiceTitan, straight from the API (speaker agent = the CSR, shown as CXR; user = the customer); group_by defaults to agent_name and takes outbound columns including the qa_* scorecard columns, e.g. [\"agent_name\",\"qa_is_flagged\"]. " +
         "The footer says where transcripts came from and how many calls had none; warnings name any where or group_by column no call has. Dates are YYYY-MM-DD, both inclusive, tenant local time. Transcripts contain customer names, phones, and addresses.",
       inputSchema: {
         tenant: tenantArg(ctx),
@@ -211,9 +311,11 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         match: z.enum(["any", "all"]).default("any").describe("any (default): a call matches if it has any term. all: it must have every term (anywhere in the call)."),
         regex: z.boolean().default(false).describe("Treat query as a regular expression (case-insensitive)."),
         speaker: z
-          .enum(["any", "agent", "user"])
+          .enum(["any", "agent", "user", "team"])
           .default("any")
-          .describe("Search only the customer's side (user: the caller, or Customer on outbound), only the call handler's (agent: the AI agent, or the CSR, CXR, on outbound), or both (any, default)."),
+          .describe(
+            "Search only the customer's side (user: the caller or texter, or Customer on outbound), only the AI agent's (agent; the CSR, CXR, on outbound), only the human team's (team: an inbound call's leg after a live transfer, or Human agent turns in a text; not for outbound), or everything (any, default, including the post-transfer leg).",
+          ),
         where: whereArg,
         group_by: z
           .array(z.string().min(1))
@@ -221,6 +323,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
           .max(3)
           .optional()
           .describe('Columns to count matches by, e.g. ["category"] or ["reason","subReason"] (inbound, default ["category"]) or ["agent_name"] (outbound, the default).'),
+        modality: modalityArg,
         agent_ids: agentIdsArg.describe("source=outbound only: restrict to these ServiceTitan agent (CSR) ids."),
         max_results: z.number().int().min(0).max(500).default(50).describe("Matching calls to list, oldest first. Default 50; counts always cover every match."),
         snippets_per_call: z.number().int().min(1).max(5).default(2).describe("Snippets per call. Default 2."),
@@ -230,6 +333,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
       annotations: READ_ONLY,
     },
     guarded(async (args) => {
+      if (args.speaker === "team" && args.source === "outbound") throw new NeticRequestError("speaker=team applies to source=inbound and text; on outbound the CSR is agent.");
       const calls = await collectCalls(ctx, args);
       const matcher = buildMatcher(args.query, { match: args.match, regex: args.regex });
       const groupBy = args.group_by ?? (args.source === "outbound" ? ["agent_name"] : ["category"]);
@@ -237,9 +341,9 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
       const results: Row[] = [];
       let searched = 0;
       for (const row of calls.rows) {
-        if (typeof row.transcript !== "string" || row.transcript.trim() === "") continue;
+        if (!hasTranscript(row)) continue;
         searched += 1;
-        const parts = searchable(row.transcript, args.speaker, calls.speakers);
+        const parts = searchableRow(row, args.speaker, calls.speakers);
         if (!matcher.matches(parts.map((p) => p.text))) continue;
         counter.add(row);
         if (results.length < args.max_results) {
@@ -248,7 +352,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         }
       }
       const groups = counter.groups();
-      const notes = joinNotes(calls.stats);
+      const notes = calls.notes;
       const warnings = columnWarnings(calls.scan, { where: args.where, groupBy });
       const lines = [
         `${counter.total} of ${searched} call(s) with a transcript match ${args.regex ? `/${args.query}/` : `"${args.query}"`} (${args.match}, speaker ${args.speaker}).`,
@@ -293,17 +397,27 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
     {
       title: "Read Netic call transcripts",
       description:
-        "Return whole call transcripts with each call's outcome columns, in batches sized to fit the context, for reading or classifying calls. Pick calls by ids (interaction id or ServiceTitan call id, e.g. from netic_search_call_transcripts), or by where plus sample. " +
+        "Return whole call transcripts (or call summaries) with each call's outcome columns, in batches sized to fit the context, for reading or classifying calls. Pick calls by ids (interaction id or ServiceTitan call id, e.g. from netic_search_call_transcripts), or by where plus sample. " +
         "To classify many calls, go batch by batch: pass the returned next_offset as offset until it is null, and tally as you go; do not ask for everything at once. Long transcripts keep their start and end with […] between. " +
-        "source=inbound (default): calls to the Netic AI agent, Agent/User turns, from the dashboard's Calls Drill Down CSV until Netic adds them to the API: " +
-        EXPORT_HOWTO +
-        " source=outbound: human CSR calls from ServiceTitan, CXR (the CSR) and Customer turns, straight from the API, with the qa_* scorecard columns beside each call. " +
+        "summaries_only=true is the cheap way to classify many inbound calls: Netic's own short call summary per call instead of the transcript (summaries exist from " +
+        SUMMARIES_SINCE +
+        "). " +
+        "source=inbound (default): calls to the Netic AI agent, Agent/User turns, then the team's leg after a live transfer (postTransferTranscript, Speaker N turns) as a second block. " +
+        "source=text: text conversations with the Netic AI (modality inbound_text or recapture_text), Agent/User/Human agent turns, with textStatus and stoppedReason beside each. " +
+        "source=outbound: human CSR calls from ServiceTitan, CXR (the CSR) and Customer turns, with the qa_* scorecard columns beside each call. All come from the API. " +
         "Dates are YYYY-MM-DD, both inclusive, tenant local time. Transcripts contain customer names, phones, and addresses.",
       inputSchema: {
         tenant: tenantArg(ctx),
         start: startArg,
         end: endArg,
         source: sourceArg,
+        modality: modalityArg,
+        summaries_only: z
+          .boolean()
+          .default(false)
+          .describe(
+            `source=inbound only: return Netic's call summary (callSummary, and callSummaryIncludesHumanLeg) instead of the transcript. Much smaller and faster, so batches hold many more calls; calls without a summary are skipped. Summaries exist only from ${SUMMARIES_SINCE}.`,
+          ),
         ids: z.array(z.string().min(1)).min(1).max(200).optional().describe("Call ids or ServiceTitan call ids to return. Other filters still apply."),
         where: whereArg,
         agent_ids: agentIdsArg.describe("source=outbound only: restrict to these ServiceTitan agent (CSR) ids."),
@@ -311,7 +425,13 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         seed: z.number().int().default(1).describe("Seed for sample=random. Default 1; keep it fixed while paging."),
         offset: z.number().int().min(0).default(0).describe("Skip this many selected calls; pass next_offset from the last batch."),
         limit: z.number().int().min(1).max(200).default(25).describe("Most calls per batch. Default 25."),
-        max_chars_per_call: z.number().int().min(200).max(20_000).default(4000).describe("Truncate each transcript to about this many characters. Default 4000 (the median inbound call is under 1000)."),
+        max_chars_per_call: z
+          .number()
+          .int()
+          .min(200)
+          .max(20_000)
+          .default(4000)
+          .describe("Truncate each transcript (and, separately, its post-transfer leg) to about this many characters. Default 4000 (the median inbound call is under 1000)."),
         max_total_chars: z.number().int().min(1000).max(200_000).default(60_000).describe("Stop the batch before transcripts pass this many characters. Default 60000."),
         csv_path: csvPathArg.describe("source=inbound only. " + (csvPathArg.description ?? "")),
       },
@@ -319,33 +439,54 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
     },
     guarded(async (args) => {
       const calls = await collectCalls(ctx, args);
-      let selected = calls.rows.filter((r) => typeof r.transcript === "string" && r.transcript.trim() !== "");
+      const summaries = args.summaries_only;
+      const summaryOf = (r: Row) => (typeof r.callSummary === "string" ? r.callSummary : "");
+      let selected = calls.rows.filter((r) => (summaries ? summaryOf(r).trim() !== "" : hasTranscript(r)));
       if (args.ids) {
         const wanted = new Set(args.ids.map((s) => s.trim()));
         selected = selected.filter((r) => calls.idOf(r).some((id) => wanted.has(id)));
       }
       if (args.sample === "random") selected = seededShuffle(selected, args.seed);
       const batch: Row[] = [];
-      const headings: string[] = [];
+      const blocks: string[] = [];
       let chars = 0;
       let i = args.offset;
       for (; i < selected.length && batch.length < args.limit; i += 1) {
         const row = selected[i]!;
-        const t = truncate(row.transcript as string, args.max_chars_per_call);
-        if (batch.length > 0 && chars + t.text.length > args.max_total_chars) break;
-        chars += t.text.length;
-        batch.push({ ...calls.meta(row), transcriptChars: row.transcriptChars ?? (row.transcript as string).length, truncated: t.truncated, transcript: t.text });
-        headings.push(calls.heading(row));
+        if (summaries) {
+          const t = truncate(summaryOf(row), args.max_chars_per_call);
+          if (batch.length > 0 && chars + t.text.length > args.max_total_chars) break;
+          chars += t.text.length;
+          batch.push({ ...calls.meta(row), callSummaryIncludesHumanLeg: row.callSummaryIncludesHumanLeg ?? null, truncated: t.truncated, callSummary: t.text });
+          blocks.push(`### ${calls.heading(row)}\n${t.text}`);
+          continue;
+        }
+        const main = typeof row.transcript === "string" ? row.transcript : "";
+        const t = truncate(main, args.max_chars_per_call);
+        const postText = postTransferText(row);
+        const p = postText !== undefined ? truncate(postText, args.max_chars_per_call) : undefined;
+        const size = t.text.length + (p?.text.length ?? 0);
+        if (batch.length > 0 && chars + size > args.max_total_chars) break;
+        chars += size;
+        batch.push({
+          ...calls.meta(row),
+          transcriptChars: row.transcriptChars ?? main.length,
+          truncated: t.truncated || p?.truncated === true,
+          transcript: t.text,
+          ...(p ? { postTransferTranscript: p.text } : {}),
+        });
+        blocks.push(`### ${calls.heading(row)}\n${t.text}${p ? `\n\n#### After the live transfer (team leg)\n${p.text}` : ""}`);
       }
       const nextOffset = i < selected.length ? i : null;
-      const notes = joinNotes(calls.stats);
+      const notes = calls.notes;
       const warnings = columnWarnings(calls.scan, { where: args.where });
+      const kind = summaries ? "summary" : "transcript";
       if (args.ids && selected.length < args.ids.length) {
-        warnings.push(`${args.ids.length - selected.length} of the ${args.ids.length} ids matched no ${args.source} call with a transcript in ${args.start} to ${args.end}.`);
+        warnings.push(`${args.ids.length - selected.length} of the ${args.ids.length} ids matched no ${args.source} call with a ${kind} in ${args.start} to ${args.end}.`);
       }
       const text = [
-        `Calls ${args.offset + 1} to ${args.offset + batch.length} of ${selected.length} selected (${chars} transcript characters).${nextOffset !== null ? ` Next batch: offset=${nextOffset}.` : " That is the last batch."}`,
-        ...batch.map((r, n) => `### ${headings[n]}\n${r.transcript}`),
+        `Calls ${args.offset + 1} to ${args.offset + batch.length} of ${selected.length} selected (${chars} ${kind} characters).${nextOffset !== null ? ` Next batch: offset=${nextOffset}.` : " That is the last batch."}`,
+        ...blocks,
         ...warnings.map((w) => `Warning: ${w}`),
         footer({
           tenant: calls.client.tenant,
@@ -365,13 +506,14 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
       return textResult(text, {
         tenant: calls.client.tenant,
         source: args.source,
+        summariesOnly: summaries,
         selected: selected.length,
         offset: args.offset,
         returned: batch.length,
         next_offset: nextOffset,
-        transcriptCharacters: chars,
+        [summaries ? "summaryCharacters" : "transcriptCharacters"]: chars,
         calls: batch,
-        transcripts: calls.stats,
+        ...(summaries ? {} : { transcripts: calls.stats }),
         notes,
         warnings,
         totalRecords: calls.totalRecords,

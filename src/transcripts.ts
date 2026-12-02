@@ -3,11 +3,12 @@ import path from "node:path";
 import type { Row } from "./client.js";
 
 /**
- * Inbound AI call transcripts. The public API does not return them (probed
- * 2026-09-30, docs/netic-api.md), but the dashboard's Calls Drill Down CSV
- * export carries an "AI Call Transcript" column. This module reads that CSV
- * and joins it onto `/interactions?modality=call` rows. If Netic adds the
- * field to the API, `apiTranscript` picks it up and the CSV is not needed.
+ * Inbound AI call and text transcripts. Since spec v1.4.0 (live 2026-12-02)
+ * `/interactions?include_transcript=all` returns `transcript` (Agent/User
+ * turns; texts add Human agent) and, for calls, `postTransferTranscript` (the
+ * team's leg after a live transfer, Speaker N turns). The dashboard's Calls
+ * Drill Down CSV ("AI Call Transcript" column) remains a fallback, joined onto
+ * `/interactions?modality=call` rows only when no row has an API transcript.
  * Pure functions plus file reads; fetching lives in src/tools/transcripts.ts.
  */
 
@@ -20,8 +21,11 @@ export const CSV_COLUMNS = {
   transcript: "AI Call Transcript",
 } as const;
 
-/** Row keys Netic might use if it adds transcripts to the API. */
+/** Row keys that carry an API transcript: `transcript` since spec v1.4.0; the others in case Netic renames it. */
 export const API_TRANSCRIPT_KEYS = ["aiCallTranscript", "transcript", "callTranscript"] as const;
+
+/** The team's leg of a call after a live transfer (include_transcript=all), Speaker N turns. */
+export const POST_TRANSFER_KEY = "postTransferTranscript";
 
 /** Columns the transcript tools add to an interaction row. */
 export const TRANSCRIPT_FIELDS = ["transcript", "transcriptChars", "agentTurns", "userTurns", "firstUserLine"] as const;
@@ -239,23 +243,40 @@ export interface Turn {
   text: string;
 }
 
-/** Speaker labels: inbound AI calls say Agent and User; outbound CSR calls say CXR and Customer. */
+/**
+ * Speaker labels: inbound AI calls say Agent and User; inbound and recapture
+ * texts say Agent, User, and Human agent (the team; live 2026-12-02, K16);
+ * outbound CSR calls say CXR and Customer.
+ */
 export interface SpeakerLabels {
   agent: string;
   user: string;
+  /** A human team member inside the same transcript (texts only). */
+  team?: string;
 }
 
 export const INBOUND_SPEAKERS: SpeakerLabels = { agent: "Agent", user: "User" };
+export const TEXT_SPEAKERS: SpeakerLabels = { agent: "Agent", user: "User", team: "Human agent" };
 export const OUTBOUND_SPEAKERS: SpeakerLabels = { agent: "CXR", user: "Customer" };
 
-const turnPattern = (labels: SpeakerLabels) => new RegExp(`(?:^|\\n)(${labels.agent}|${labels.user}):[ \\t]?`, "g");
-const TURN = turnPattern(INBOUND_SPEAKERS);
-const OUTBOUND_TURN = turnPattern(OUTBOUND_SPEAKERS);
+const turnPattern = (labels: SpeakerLabels) =>
+  new RegExp(`(?:^|\\n)(${[labels.agent, labels.user, labels.team].filter(Boolean).join("|")}):[ \\t]?`, "g");
+const PATTERNS = new Map<SpeakerLabels, RegExp>([INBOUND_SPEAKERS, TEXT_SPEAKERS, OUTBOUND_SPEAKERS].map((l) => [l, turnPattern(l)]));
+/** postTransferTranscript turns: "Speaker 0:", "Speaker 100:" and so on (live 2026-12-02, K18). Which number is the team is not stated. */
+const POST_TRANSFER_TURN = /(?:^|\n)(Speaker \d+):[ \t]?/g;
 
 /** Split "Agent: …\nUser: …" (or "CXR:" and "Customer:") into turns. Text before the first label is one unlabeled turn. */
 export function turns(transcript: string, labels: SpeakerLabels = INBOUND_SPEAKERS): Turn[] {
+  return splitTurns(transcript, PATTERNS.get(labels) ?? turnPattern(labels));
+}
+
+/** Turns of a postTransferTranscript, speakers "Speaker N". */
+export function postTransferTurns(transcript: string): Turn[] {
+  return splitTurns(transcript, POST_TRANSFER_TURN);
+}
+
+function splitTurns(transcript: string, pattern: RegExp): Turn[] {
   const out: Turn[] = [];
-  const pattern = labels === INBOUND_SPEAKERS ? TURN : labels === OUTBOUND_SPEAKERS ? OUTBOUND_TURN : turnPattern(labels);
   const marks = [...transcript.matchAll(pattern)];
   const lead = marks.length > 0 ? transcript.slice(0, marks[0]!.index).trim() : transcript.trim();
   if (lead) out.push({ speaker: "", text: lead });
@@ -294,6 +315,10 @@ export interface JoinStats {
   ambiguous: number;
   /** CSV rows inside the API rows' date span that no API row took. */
   csvUnused: number;
+  /** Why the CSV was read: the caller named it, or the API sent no transcript for any row. */
+  csvReason?: "csv_path" | "no_api_transcripts";
+  /** API rows with a postTransferTranscript (the team's leg after a live transfer). */
+  postTransfer?: number;
 }
 
 const key = (phone: unknown, date: unknown) => `${String(phone ?? "")}|${String(date ?? "")}`;
@@ -310,6 +335,7 @@ export function attachTranscripts(apiRows: Row[], drilldown: Drilldown | undefin
   const fromApi = apiRows.map(apiTranscript);
   if (fromApi.some((t) => t !== undefined)) {
     stats.source = "api";
+    stats.postTransfer = apiRows.filter((r) => postTransferText(r) !== undefined).length;
     const rows = apiRows.map((r, i) => {
       const t = fromApi[i];
       if (t === undefined) {
@@ -378,11 +404,16 @@ export function attachTranscripts(apiRows: Row[], drilldown: Drilldown | undefin
   return { rows, stats };
 }
 
-/** One footer note on where transcripts came from and how complete they are. */
-export function joinNotes(s: JoinStats): string[] {
-  if (s.source === "api") return [`transcripts from the API on ${s.withTranscript} of ${s.apiRows} call(s)`];
+/** One footer note on where transcripts came from and how complete they are. `noun` names the rows (call, conversation). */
+export function joinNotes(s: JoinStats, noun = "call"): string[] {
+  if (s.source === "api") {
+    const notes = [`transcripts from the API on ${s.withTranscript} of ${s.apiRows} ${noun}(s)`];
+    if (s.postTransfer) notes.push(`${s.postTransfer} ${noun}(s) also have the team's leg after a live transfer (postTransferTranscript)`);
+    return notes;
+  }
   if (s.source === "none") return ["no transcripts attached"];
   const notes = [
+    ...(s.csvReason === "no_api_transcripts" ? ["the API returned no transcripts for these calls; using the Calls Drill Down CSV fallback"] : []),
     `transcripts from ${path.basename(s.csvPath ?? "")} (covers ${s.csvFirst} to ${s.csvLast}) on ${s.withTranscript} of ${s.apiRows} call(s)`,
   ];
   const gaps: string[] = [];
@@ -442,13 +473,44 @@ export function buildMatcher(query: string, opts: { match: "any" | "all"; regex:
   };
 }
 
-export type Speaker = "any" | "agent" | "user";
+export type Speaker = "any" | "agent" | "user" | "team";
 
-/** The text a search looks at: the whole transcript, or one side's turns. */
+/** The text a search looks at: the whole transcript, or one side's turns. `team` keeps the labels' team turns (texts' Human agent). */
 export function searchable(transcript: string, speaker: Speaker, labels: SpeakerLabels = INBOUND_SPEAKERS): Turn[] {
   if (speaker === "any") return turns(transcript, labels);
-  const want = speaker === "agent" ? labels.agent : labels.user;
+  const want = speaker === "agent" ? labels.agent : speaker === "user" ? labels.user : labels.team;
+  if (!want) return [];
   return turns(transcript, labels).filter((t) => t.speaker === want);
+}
+
+/** A row's postTransferTranscript, if it has a non-blank one. */
+export function postTransferText(row: Row): string | undefined {
+  const v = row[POST_TRANSFER_KEY];
+  return typeof v === "string" && v.trim() !== "" ? v : undefined;
+}
+
+/** Speaker shown on a post-transfer turn, so snippets say which leg they came from. */
+export const TEAM_LEG = "Team leg";
+
+/**
+ * The parts of one row a search looks at. `transcript` is the AI leg (or the
+ * whole text conversation); `postTransferTranscript` is the team's leg after
+ * a live transfer, whose Speaker N labels do not say who is who. agent and
+ * user search the AI leg's turns; team searches the post-transfer leg plus
+ * any team turns inside the transcript (texts' Human agent); any searches all.
+ */
+export function searchableRow(row: Row, speaker: Speaker, labels: SpeakerLabels = INBOUND_SPEAKERS): Turn[] {
+  const main = typeof row.transcript === "string" ? row.transcript : "";
+  const post = postTransferText(row);
+  const postParts = post ? postTransferTurns(post).map((t) => ({ speaker: t.speaker ? `${TEAM_LEG}, ${t.speaker}` : TEAM_LEG, text: t.text })) : [];
+  if (speaker === "agent" || speaker === "user") return main ? searchable(main, speaker, labels) : [];
+  if (speaker === "team") return [...(main && labels.team ? searchable(main, "team", labels) : []), ...postParts];
+  return [...(main ? turns(main, labels) : []), ...postParts];
+}
+
+/** Whether a row has any transcript text to search or read. */
+export function hasTranscript(row: Row): boolean {
+  return (typeof row.transcript === "string" && row.transcript.trim() !== "") || postTransferText(row) !== undefined;
 }
 
 /** Transcript stats for calls whose transcripts come straight from the API rows (outbound). */
