@@ -3,12 +3,47 @@
  * by variant. The probe compares live rows against these. Keep in step with
  * the spec when Netic ships a new version.
  */
-export const INTERACTION_KEYS = [
-  "id", "updatedAt", "postTransferUpdatedAt", "tenant", "phoneNumber", "date", "leadStatus", "category", "reason",
-  "subReason", "trade", "workType", "triagedJobType", "serviceTitanCallId", "serviceTitanCampaignId",
+
+/** Interaction keys on every row, whatever the modality and options (42 in v1.4.0). */
+export const INTERACTION_BASE_KEYS = [
+  "id", "updatedAt", "postTransferUpdatedAt", "tenant", "phoneNumber", "date", "dateTime", "callDurationAi",
+  "callDurationHuman", "callDurationTotal", "leadStatus", "category", "reason", "subReason", "trade", "workType",
+  "triagedJobType", "jobId", "transferredTo", "transferNumber", "transferAnswered", "postTransferOutcome",
+  "postTransferReason", "postTransferSubReason", "postTransferJobId", "postTransferJobType", "bookedByOther",
+  "bookedByOtherJobId", "serviceTitanCallId", "serviceTitanBookingId", "serviceTitanCampaignId",
   "serviceTitanCampaignName", "modality", "leadSource", "gclid", "msclkid", "utmSource", "utmMedium", "utmCampaign",
   "utmContent", "utmTerm", "utmId",
 ];
+
+/** Only on `inbound_text` and `recapture_text` rows; absent on call rows. */
+export const INTERACTION_TEXT_KEYS = [
+  "lastNeticMessageAt", "lastTeamMessageAt", "lastCustomerMessageAt", "lastActivityAt", "textStatus", "stoppedReason",
+];
+
+/**
+ * Only with `include_transcript`. `ai` adds `transcript`; `all` also adds
+ * `postTransferTranscript` (always null on text rows).
+ */
+export const INTERACTION_TRANSCRIPT_AI_KEYS = ["transcript"];
+export const INTERACTION_TRANSCRIPT_ALL_KEYS = ["transcript", "postTransferTranscript"];
+
+/** Only with `include_summary=true`. */
+export const INTERACTION_SUMMARY_KEYS = ["callSummary", "callSummaryIncludesHumanLeg", "callSummaryUpdatedAt"];
+
+/** Every interaction field in the v1.4.0 spec, whichever modality or option adds it. */
+export const INTERACTION_KEYS = [
+  ...INTERACTION_BASE_KEYS, ...INTERACTION_TRANSCRIPT_ALL_KEYS, ...INTERACTION_SUMMARY_KEYS, ...INTERACTION_TEXT_KEYS,
+];
+
+/** The keys an interaction row should carry for this modality and these options. */
+export function interactionKeys(opts: { text?: boolean; transcript?: "ai" | "all"; summary?: boolean } = {}): string[] {
+  return [
+    ...INTERACTION_BASE_KEYS,
+    ...(opts.transcript === "all" ? INTERACTION_TRANSCRIPT_ALL_KEYS : opts.transcript === "ai" ? INTERACTION_TRANSCRIPT_AI_KEYS : []),
+    ...(opts.summary ? INTERACTION_SUMMARY_KEYS : []),
+    ...(opts.text ? INTERACTION_TEXT_KEYS : []),
+  ];
+}
 
 export const TGL_SERVICETITAN_KEYS = [
   "booked_at", "job_id", "job_type_name", "booked_by_technician_id", "technician_name", "source_business_unit",
@@ -50,11 +85,22 @@ export const OUTBOUND_KEYS = [
   "customer_phone", "call_type", "call_reason", "summary", "transcript", "analysis",
 ];
 
-/**
- * Utilization is not in the vendor spec. These are the row keys seen live on
- * all four tenants on 2026-09-25, from Netic's own 400 hint and responses.
- */
+/** Utilization rows (in the spec since v1.4.0; matches what the probe saw live since 2026-09-25). */
 export const UTILIZATION_KEYS = [
   "date", "type", "name", "businessUnitId", "groups", "percentBooked", "jobHours", "shiftHours", "nonJobHours",
   "availableHours", "jobs",
 ];
+
+/** `/api/public/metrics/texts/messages` rows with `format=json`; every value is a string. */
+export const TEXT_MESSAGE_KEYS = ["interaction_id", "customer_phone", "assistant_phone", "sent_at", "sender", "agent_name"];
+
+/** `/api/public/sms-consent` rows. `lastConsentEvent` is an object with `LAST_CONSENT_EVENT_KEYS`. */
+export const SMS_CONSENT_KEYS = [
+  "phoneNumber", "serviceTitanCustomerId", "globalSmsStatus", "promotionalSmsStatus", "fsmDoNotText", "lastConsentEvent",
+  "updatedAt",
+];
+
+export const LAST_CONSENT_EVENT_KEYS = ["eventType", "occurredAt", "sourceType", "marketingType"];
+
+/** sms-consent's keyset `pagination`, in place of the report `PaginationMeta`. */
+export const CURSOR_PAGINATION_KEYS = ["limit", "hasMore", "nextCursor"];

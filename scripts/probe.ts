@@ -1,8 +1,8 @@
 /**
  * Check docs/vendor/netic-openapi.yaml against the live API for every tenant
  * in .env. GET only, and never web/leads: typed calls go through NeticClient,
- * and the few deliberately invalid calls go through rawGet, which accepts only
- * the report paths.
+ * and the few deliberately invalid or format-default calls go through
+ * rawGet, which accepts only the report paths.
  *
  * Raw responses (customer PII) go to probe-output/<date>/<tenant>/, which is
  * gitignored. The console and summary.json carry only key names, types,
@@ -13,10 +13,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { NeticClient, assertAllowedPath, type Envelope, type QueryParams, type Row } from "../src/client.js";
+import { NeticClient, SMS_CONSENT_PATH, assertAllowedPath, type Envelope, type QueryParams, type Row } from "../src/client.js";
 import { loadConfig, type TenantConfig } from "../src/config.js";
 import { addDays } from "../src/dates.js";
-import { REPORT_INFO, type Report } from "../src/endpoints.js";
+import { REPORT_INFO, TEXT_MESSAGES_PATH, type Report } from "../src/endpoints.js";
 import { describeError } from "../src/format.js";
 import { localDate, neticEnv, root } from "./env.js";
 import * as SPEC from "./spec-keys.js";
@@ -63,7 +63,8 @@ interface RawResponse {
 
 /**
  * GET a report path without the client's preflight, for the checks that must
- * send invalid parameters. Only the report paths are accepted.
+ * send invalid parameters or see a default format. Only the report paths are
+ * accepted (never sms-consent or web/leads).
  */
 async function rawGet(tenant: TenantConfig | undefined, reportPath: string, params: QueryParams): Promise<RawResponse> {
   assertAllowedPath(reportPath);
@@ -121,15 +122,15 @@ function classify(report: Report, row: Row | undefined): string {
   return "n/a";
 }
 
-const SPEC_KEYS: Record<Report, (row: Row | undefined) => string[]> = {
-  interactions: () => SPEC.INTERACTION_KEYS,
+const SPEC_KEYS: Record<Report, (row: Row | undefined, params: QueryParams) => string[]> = {
+  interactions: (_row, params) => SPEC.interactionKeys({ text: params.modality !== "call" }),
   scheduler_sessions: () => SPEC.SCHEDULER_SESSION_KEYS,
   scheduler_bookings: (row) => (row && "service_titan_job_id" in row ? SPEC.SCHEDULER_BOOKING_SERVICETITAN_KEYS : SPEC.SCHEDULER_BOOKING_SESSION_KEYS),
   tgl_bookings: (row) => (row && "outcome_type" in row ? SPEC.TGL_CARGAS_KEYS : SPEC.TGL_SERVICETITAN_KEYS),
   referrer_bookings: () => SPEC.REFERRER_KEYS,
   outbound_calls: () => SPEC.OUTBOUND_KEYS,
   utilization: () => SPEC.UTILIZATION_KEYS,
-  text_messages: () => [], // Not probed here yet; W1-B adds TEXT_MESSAGE_KEYS.
+  text_messages: () => SPEC.TEXT_MESSAGE_KEYS,
 };
 
 /** MM/dd/yyyy HH:mm -> YYYY-MM-DD, or undefined. */
@@ -184,9 +185,9 @@ async function probeTenant(t: TenantConfig): Promise<Record<string, unknown>> {
       totalRecords: r.value?.pagination.totalRecords,
       variant: classify(report, row),
       rowShape: shape(row),
-      drift: drift(row, SPEC_KEYS[report](row)),
-      // Inbound call transcripts are only in the dashboard CSV (2026-09-30); this shows when the API gains them.
-      transcriptKeys: Object.keys(row ?? {}).filter((k) => /transcript|recording/i.test(k)),
+      drift: drift(row, SPEC_KEYS[report](row, extra)),
+      // Interactions carry these only with include_transcript or include_summary (section 10 asks for them).
+      transcriptKeys: report === "interactions" ? Object.keys(row ?? {}).filter((k) => /transcript|summary|recording/i.test(k)) : undefined,
     };
   }
   summary.endpoints = endpoints;
@@ -288,10 +289,175 @@ async function probeTenant(t: TenantConfig): Promise<Record<string, unknown>> {
     createdParams: errorShape(await rawGet(t, util, { createdOnOrAfter: end, createdBefore: end })),
   };
 
+  // 10: spec v1.4.0 additions.
+  summary.v140 = await probeV140(t, client, save, noteTenant);
+
   // 8: tenant isolation. Every row's tenant field should name this token's tenant.
   summary.tenantFieldValues = [...tenantValues];
   summary.apiCalls = client.requestCount;
   return summary;
+}
+
+/** Count each value of a short enum-like field. */
+function valueCounts(rows: Row[], key: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const r of rows) {
+    const v = String(r[key]);
+    out[v] = (out[v] ?? 0) + 1;
+  }
+  return out;
+}
+
+/** Rows where the field is a non-blank string or any other non-null value. */
+function filled(rows: Row[], key: string): number {
+  return rows.filter((r) => (typeof r[key] === "string" ? (r[key] as string).trim() !== "" : r[key] !== null && r[key] !== undefined)).length;
+}
+
+/**
+ * Speaker labels at the start of transcript lines ("Agent", "User",
+ * "Speaker 1") and how many lines carry each. Labels only, never the text,
+ * and only labels seen on at least two rows, to keep stray words out.
+ */
+function speakerLabels(rows: Row[], key: string): Record<string, number> {
+  const lines = new Map<string, number>();
+  const rowsWith = new Map<string, number>();
+  for (const r of rows) {
+    const text = r[key];
+    if (typeof text !== "string") continue;
+    const seen = new Set<string>();
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^([A-Za-z][A-Za-z ]{0,18}?\d{0,2}):/.exec(line.trim());
+      if (!m || !m[1]) continue;
+      lines.set(m[1], (lines.get(m[1]) ?? 0) + 1);
+      seen.add(m[1]);
+    }
+    for (const l of seen) rowsWith.set(l, (rowsWith.get(l) ?? 0) + 1);
+  }
+  return Object.fromEntries([...lines].filter(([l]) => (rowsWith.get(l) ?? 0) >= 2).sort((a, b) => b[1] - a[1]).slice(0, 10));
+}
+
+/** Section 10: what spec v1.4.0 added. Counts, key names, enum values, and statuses only. */
+async function probeV140(
+  t: TenantConfig,
+  client: NeticClient,
+  save: (name: string, body: unknown) => void,
+  noteTenant: (rows: Row[]) => void,
+): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  const interactions = REPORT_INFO.interactions.path;
+  const range7 = { createdOnOrAfter: start7, createdBefore: end };
+
+  // 10a: call transcripts and summaries on one 100-row page.
+  const calls = await timed(() =>
+    client.getPage(interactions, { ...range7, modality: "call", include_transcript: "all", include_summary: "true", pageSize: 100 }),
+  );
+  if (calls.value) save("10a-calls-transcript-summary", calls.value);
+  const callRows = calls.value?.data ?? [];
+  noteTenant(callRows);
+  out.callTranscripts = {
+    ok: calls.ok,
+    ms: calls.ms,
+    error: calls.error,
+    rows: callRows.length,
+    totalRecords: calls.value?.pagination.totalRecords,
+    transcriptKeys: Object.keys(callRows[0] ?? {}).filter((k) => /transcript|summary|recording/i.test(k)),
+    drift: drift(callRows[0], SPEC.interactionKeys({ transcript: "all", summary: true })),
+    withTranscript: filled(callRows, "transcript"),
+    withPostTransferTranscript: filled(callRows, "postTransferTranscript"),
+    withSummary: filled(callRows, "callSummary"),
+    summaryIncludesHumanLeg: valueCounts(callRows, "callSummaryIncludesHumanLeg"),
+    transcriptSpeakers: speakerLabels(callRows, "transcript"),
+    postTransferSpeakers: speakerLabels(callRows, "postTransferTranscript"),
+  };
+
+  // 10b: page-size caps with transcripts (100) and with summaries alone (1000).
+  out.transcriptPageSize101 = errorShape(await rawGet(t, interactions, { ...range7, modality: "call", include_transcript: "all", pageSize: 101 }));
+  out.summaryPageSize1001 = errorShape(await rawGet(t, interactions, { ...range7, modality: "call", include_summary: "true", pageSize: 1001 }));
+
+  // 10e: inbound text rows with transcripts: keys versus the spec, and text status values.
+  let textWindow = "7d";
+  let texts = await timed(() => client.getPage(interactions, { ...range7, modality: "inbound_text", include_transcript: "all", pageSize: 100 }));
+  if (texts.ok && texts.value && texts.value.data.length === 0) {
+    const wider = await timed(() =>
+      client.getPage(interactions, { createdOnOrAfter: addDays(end, -44), createdBefore: end, modality: "inbound_text", include_transcript: "all", pageSize: 100 }),
+    );
+    if (wider.ok) {
+      texts = wider;
+      textWindow = "45d";
+    }
+  }
+  if (texts.value) save("10e-inbound-text-transcript", texts.value);
+  const textRows = texts.value?.data ?? [];
+  noteTenant(textRows);
+  out.inboundTextTranscripts =
+    textRows.length === 0
+      ? { ok: texts.ok, ms: texts.ms, error: texts.error, window: textWindow, rows: 0, note: "empty" }
+      : {
+          ok: texts.ok,
+          ms: texts.ms,
+          window: textWindow,
+          rows: textRows.length,
+          totalRecords: texts.value?.pagination.totalRecords,
+          keyCount: Object.keys(textRows[0] ?? {}).length,
+          drift: drift(textRows[0], SPEC.interactionKeys({ text: true, transcript: "all" })),
+          withTranscript: filled(textRows, "transcript"),
+          withPostTransferTranscript: filled(textRows, "postTransferTranscript"),
+          textStatus: valueCounts(textRows, "textStatus"),
+          stoppedReason: valueCounts(textRows, "stoppedReason"),
+          transcriptSpeakers: speakerLabels(textRows, "transcript"),
+        };
+
+  // 10c: texts/messages over one UTC day: JSON keys versus the spec (the client forces format=json),
+  // the CSV default and a bare-date 400 (rawGet, which sends the params as given).
+  const day = { sentAtOrAfter: `${end}T00:00:00Z`, sentBefore: `${addDays(end, 1)}T00:00:00Z` };
+  const msgs = await timed(() => client.getPage(TEXT_MESSAGES_PATH, { ...day, pageSize: 5000 }));
+  const msgRows = msgs.value?.data ?? [];
+  if (msgs.value) save("10c-text-messages", msgs.value);
+  out.textMessages = !msgs.ok
+    ? { ok: false, ms: msgs.ms, error: msgs.error }
+    : {
+        ok: true,
+        ms: msgs.ms,
+        window: `${day.sentAtOrAfter} to ${day.sentBefore}`,
+        envelopeKeys: msgs.value ? Object.keys(msgs.value) : [],
+        pagination: paginationShape(msgs.value),
+        totalRecords: msgs.value?.pagination.totalRecords,
+        rows: msgRows.length,
+        note: msgRows.length === 0 ? "empty" : undefined,
+        rowShape: shape(msgRows[0]),
+        drift: drift(msgRows[0], SPEC.TEXT_MESSAGE_KEYS),
+        sender: valueCounts(msgRows, "sender"),
+        withAgentName: filled(msgRows, "agent_name"),
+        distinctInteractions: new Set(msgRows.map((r) => String(r.interaction_id))).size,
+      };
+  const msgCsv = await rawGet(t, TEXT_MESSAGES_PATH, { ...day, pageSize: 1 });
+  out.textMessagesDefault = { status: msgCsv.status, contentType: msgCsv.contentType, csvHeader: msgCsv.text.split(/\r?\n/)[0]?.slice(0, 300) };
+  out.textMessagesBareDate = errorShape(await rawGet(t, TEXT_MESSAGES_PATH, { sentAtOrAfter: end, sentBefore: addDays(end, 1), format: "json", pageSize: 1 }));
+
+  // 10d: sms-consent, five rows. Keys and enum values only; the cursor is opaque and stays out.
+  const consent = await timed(() => client.get<{ data?: Row[]; pagination?: Row }>(SMS_CONSENT_PATH, { limit: 5 }));
+  const cBody = consent.value && typeof consent.value === "object" ? consent.value : undefined;
+  const cRows = Array.isArray(cBody?.data) ? cBody.data : [];
+  if (cBody) save("10d-sms-consent", cBody);
+  const event = cRows[0]?.lastConsentEvent;
+  out.smsConsent = !consent.ok
+    ? { ok: false, ms: consent.ms, error: consent.error }
+    : {
+        ok: true,
+        ms: consent.ms,
+        envelopeKeys: cBody ? Object.keys(cBody) : [],
+        pagination: shape(cBody?.pagination),
+        paginationDrift: drift(cBody?.pagination, SPEC.CURSOR_PAGINATION_KEYS),
+        rows: cRows.length,
+        note: cRows.length === 0 ? "empty" : undefined,
+        rowShape: shape(cRows[0]),
+        drift: drift(cRows[0], SPEC.SMS_CONSENT_KEYS),
+        lastConsentEventDrift: drift(event && typeof event === "object" ? (event as Row) : undefined, SPEC.LAST_CONSENT_EVENT_KEYS),
+        globalSmsStatus: valueCounts(cRows, "globalSmsStatus"),
+        promotionalSmsStatus: valueCounts(cRows, "promotionalSmsStatus"),
+        fsmDoNotText: valueCounts(cRows, "fsmDoNotText"),
+      };
+  return out;
 }
 
 fs.mkdirSync(outRoot, { recursive: true });
