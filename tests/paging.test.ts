@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NeticApiError, NeticClient, type Row } from "../src/client.js";
 import { addDays, inclusiveDays } from "../src/dates.js";
-import { rangeNotes, walkRange } from "../src/paging.js";
+import { rangeNotes, walkCursor, walkPages, walkRange, type WalkResult } from "../src/paging.js";
 
 // Invented utilization rows: two business units per day.
 function rowsFor(start: string, end: string): Row[] {
@@ -164,5 +164,187 @@ describe("walkRange splits a utilization window after a server error", () => {
       }),
     ).rejects.toThrow(/500/);
     expect(requests).toHaveLength(1);
+  });
+});
+
+const INTERACTIONS = "/api/public/metrics/interactions";
+const callParams = { modality: "call", createdOnOrAfter: "2026-11-01", createdBefore: "2026-11-30" };
+
+/**
+ * A fake interactions API over `total` invented rows. Later pages answer
+ * sooner, so a concurrent walk sees them complete out of order. Tracks the
+ * most requests in flight at once.
+ */
+function pagedClient(total: number, opts: { failPage?: number } = {}) {
+  const requests: Array<{ page: number; pageSize: number }> = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    const page = Number(url.searchParams.get("page"));
+    const pageSize = Number(url.searchParams.get("pageSize"));
+    requests.push({ page, pageSize });
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await new Promise((r) => setTimeout(r, Math.max(1, 20 - page * 2)));
+      if (page === opts.failPage) {
+        return new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "content-type": "application/json" } });
+      }
+      const all = Array.from({ length: total }, (_, i) => ({ id: `r${i}`, odd: i % 2 === 1 ? "yes" : "no" }));
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const body = {
+        data: all.slice((page - 1) * pageSize, page * pageSize),
+        pagination: { page, pageSize, totalRecords: total, totalPages, hasMore: page < totalPages },
+      };
+      return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+    } finally {
+      inFlight -= 1;
+    }
+  }) as typeof fetch;
+  const client = new NeticClient({ tenant: "nash", token: "t", baseUrl: "https://example.test", timeoutMs: 5000, fetchImpl, sleep: async () => {} });
+  return { client, requests, maxInFlight: () => maxInFlight };
+}
+
+const summary = (r: WalkResult) => ({ ids: r.rows.map((x) => x.id), matched: r.matched, scanned: r.scanned, totalRecords: r.totalRecords, pages: r.pages, hasMore: r.hasMore });
+
+describe("walkPages clamps pageSize to the page cap", () => {
+  it("sends pageSize 100 when asked for 5000 with include_transcript=ai", async () => {
+    const { client, requests } = pagedClient(250);
+    const r = await walkPages(client, INTERACTIONS, { ...callParams, include_transcript: "ai" }, { pageSize: 5000, maxRows: Infinity });
+    expect(requests.map((q) => q.pageSize)).toEqual([100, 100, 100]);
+    expect(r.matched).toBe(250);
+  });
+
+  it("sends pageSize 1000 with include_summary=true alone, and 5000 without either", async () => {
+    const withSummary = pagedClient(10);
+    await walkPages(withSummary.client, INTERACTIONS, { ...callParams, include_summary: true }, { pageSize: 5000, maxRows: Infinity });
+    expect(withSummary.requests[0]?.pageSize).toBe(1000);
+    const plain = pagedClient(10);
+    await walkPages(plain.client, INTERACTIONS, callParams, { pageSize: 5000, maxRows: Infinity });
+    expect(plain.requests[0]?.pageSize).toBe(5000);
+  });
+});
+
+describe("walkPages with concurrency", () => {
+  // 650 rows at pageSize 100: 7 pages, the last one half full.
+  const walk = (concurrency: number, extra: { maxRows?: number; filter?: (r: Row) => boolean; onRows?: (rows: Row[]) => void } = {}) => {
+    const fake = pagedClient(650);
+    const result = walkPages(fake.client, INTERACTIONS, { ...callParams, include_transcript: "all" }, { pageSize: 100, maxRows: Infinity, concurrency, ...extra });
+    return { fake, result };
+  };
+
+  it("returns the same rows in the same order, hasMore, scanned, and totalRecords as a sequential walk", async () => {
+    const seq = walk(1);
+    const par = walk(4);
+    const [s, p] = await Promise.all([seq.result, par.result]);
+    expect(summary(p)).toEqual(summary(s));
+    expect(s).toMatchObject({ matched: 650, scanned: 650, totalRecords: 650, pages: 7, hasMore: false });
+    expect(seq.fake.maxInFlight()).toBe(1);
+    expect(par.fake.maxInFlight()).toBe(4);
+    expect(par.fake.requests).toHaveLength(7);
+  });
+
+  it("never has more than concurrency requests in flight", async () => {
+    for (const c of [2, 3, 6]) {
+      const { fake, result } = walk(c);
+      expect((await result).matched).toBe(650);
+      expect(fake.maxInFlight()).toBe(c);
+    }
+  });
+
+  it("defaults to 4 in flight at pageSize 1000 or less, and to 1 above", async () => {
+    const small = pagedClient(650);
+    await walkPages(small.client, INTERACTIONS, callParams, { pageSize: 100, maxRows: Infinity });
+    expect(small.maxInFlight()).toBe(4);
+    const big = pagedClient(12_000);
+    await walkPages(big.client, INTERACTIONS, callParams, { pageSize: 5000, maxRows: Infinity });
+    expect(big.maxInFlight()).toBe(1);
+    expect(big.requests).toHaveLength(3);
+  });
+
+  it("stops early at maxRows, with the same result as a sequential walk", async () => {
+    const seq = walk(1, { maxRows: 250 });
+    const par = walk(4, { maxRows: 250 });
+    const [s, p] = await Promise.all([seq.result, par.result]);
+    expect(summary(p)).toEqual(summary(s));
+    expect(p).toMatchObject({ matched: 250, scanned: 300, hasMore: true, pages: 3 });
+    // 250 rows are certain once pages 1 to 3 are issued, so no later page is requested.
+    expect(par.fake.requests.map((q) => q.page).sort()).toEqual([1, 2, 3]);
+  });
+
+  it("stops at a maxRows that ends exactly on a page boundary", async () => {
+    const par = walk(4, { maxRows: 200 });
+    const p = await par.result;
+    expect(p).toMatchObject({ matched: 200, hasMore: true, pages: 2 });
+    expect(par.fake.requests.map((q) => q.page).sort()).toEqual([1, 2]);
+  });
+
+  it("matches a sequential walk with a filter and maxRows, streaming in page order", async () => {
+    const odd = (r: Row) => r.odd === "yes";
+    const streamed: unknown[] = [];
+    const seq = walk(1, { maxRows: 180, filter: odd });
+    const par = walk(4, { maxRows: 180, filter: odd, onRows: (rows) => void streamed.push(...rows.map((r) => r.id)) });
+    const [s, p] = await Promise.all([seq.result, par.result]);
+    expect(streamed).toEqual(s.rows.map((r) => r.id));
+    expect({ ...summary(p), ids: undefined }).toEqual({ ...summary(s), ids: undefined });
+    expect(p).toMatchObject({ matched: 180, hasMore: true, pages: 4, scanned: 400 });
+  });
+
+  it("throws a failed page after keeping the pages before it, like a sequential walk", async () => {
+    const fake = pagedClient(650, { failPage: 3 });
+    const kept: unknown[] = [];
+    const err = await walkPages(fake.client, INTERACTIONS, { ...callParams, include_transcript: "ai" }, {
+      pageSize: 100,
+      maxRows: Infinity,
+      concurrency: 4,
+      onRows: (rows) => void kept.push(...rows.map((r) => r.id)),
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NeticApiError);
+    expect(kept).toHaveLength(200);
+  });
+});
+
+describe("walkCursor", () => {
+  /** A fake sms-consent API over `total` invented rows, cursor-paged. */
+  function cursorClient(total = 7) {
+    const requests: URLSearchParams[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      requests.push(url.searchParams);
+      const limit = Number(url.searchParams.get("limit"));
+      const from = url.searchParams.get("cursor") ? Number(url.searchParams.get("cursor")?.slice(1)) : 0;
+      const data = Array.from({ length: Math.max(0, Math.min(limit, total - from)) }, (_, i) => ({ phoneNumber: `+1555555${String(from + i).padStart(4, "0")}` }));
+      const hasMore = from + limit < total;
+      const body = { data, pagination: { limit, hasMore, nextCursor: hasMore ? `c${from + limit}` : null } };
+      return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const client = new NeticClient({ tenant: "nash", token: "t", baseUrl: "https://example.test", timeoutMs: 1000, fetchImpl, sleep: async () => {} });
+    return { client, requests };
+  }
+
+  it("follows nextCursor until hasMore is false", async () => {
+    const { client, requests } = cursorClient();
+    const r = await walkCursor(client, "/api/public/sms-consent", {}, { limit: 3, maxRows: Infinity });
+    expect(r).toMatchObject({ hasMore: false, scanned: 7, pages: 3 });
+    expect(r.rows).toHaveLength(7);
+    expect(requests.map((q) => q.get("cursor"))).toEqual([null, "c3", "c6"]);
+    expect(requests.every((q) => q.get("limit") === "3")).toBe(true);
+  });
+
+  it("honors maxRows mid-page and on a page boundary", async () => {
+    const mid = cursorClient();
+    const r = await walkCursor(mid.client, "/api/public/sms-consent", { updatedSince: "2026-11-01T00:00:00Z" }, { limit: 3, maxRows: 4 });
+    expect(r).toMatchObject({ hasMore: true, scanned: 6, pages: 2 });
+    expect(r.rows).toHaveLength(4);
+    expect(mid.requests[0]?.get("updatedSince")).toBe("2026-11-01T00:00:00Z");
+
+    const edge = cursorClient();
+    const e = await walkCursor(edge.client, "/api/public/sms-consent", {}, { limit: 3, maxRows: 6 });
+    expect(e).toMatchObject({ hasMore: true, scanned: 6, pages: 2 });
+
+    const all = cursorClient(6);
+    const a = await walkCursor(all.client, "/api/public/sms-consent", {}, { limit: 3, maxRows: 6 });
+    expect(a).toMatchObject({ hasMore: false, scanned: 6, pages: 2 });
   });
 });

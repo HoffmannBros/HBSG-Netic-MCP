@@ -1,4 +1,4 @@
-/** The report endpoints: six in docs/vendor/netic-openapi.yaml, plus utilization. All are GET. */
+/** The report endpoints: seven in docs/vendor/netic-openapi.yaml (v1.4.0), plus utilization. All are GET. */
 
 export const PATH_PREFIX = "/api/public/metrics/";
 
@@ -13,6 +13,7 @@ export const REPORTS = [
   "referrer_bookings",
   "outbound_calls",
   "utilization",
+  "text_messages",
 ] as const;
 export type Report = (typeof REPORTS)[number];
 
@@ -21,14 +22,21 @@ export interface DateParams {
   end: string;
 }
 
-/** The six spec endpoints filter on creation date. */
+/** The spec's report endpoints, except texts/messages, filter on creation date. */
 export const CREATED_DATE_PARAMS: DateParams = { start: "createdOnOrAfter", end: "createdBefore" };
+
+/**
+ * `date`: YYYY-MM-DD, both bounds inclusive, tenant local. `timestamp`: ISO
+ * 8601 instants with an offset or Z, half-open [start, end) (texts/messages).
+ */
+export type DateKind = "date" | "timestamp";
 
 export interface ReportInfo {
   path: string;
   label: string;
-  /** The API's names for the inclusive start and end dates. */
+  /** The API's names for the start and end of the range: inclusive dates, or a half-open timestamp window. */
   dateParams: DateParams;
+  dateKind: DateKind;
   /** Longest inclusive range one request may span; longer ranges are split. */
   maxRangeDays?: number;
   /** Identity of a row, for dropping duplicates when a range is split. */
@@ -45,6 +53,7 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
     path: "/api/public/metrics/interactions",
     label: "inbound interactions",
     dateParams: CREATED_DATE_PARAMS,
+    dateKind: "date",
     defaultColumns: [
       "date",
       "phoneNumber",
@@ -60,12 +69,17 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
       "postTransferOutcome",
       "jobId",
       "callDurationTotal",
+      // Text rows only (spec v1.4.0); call rows lack them, so they show only for texts.
+      "textStatus",
+      "stoppedReason",
+      "lastActivityAt",
     ],
   },
   scheduler_sessions: {
     path: "/api/public/metrics/scheduler/sessions",
     label: "online scheduler sessions",
     dateParams: CREATED_DATE_PARAMS,
+    dateKind: "date",
     defaultColumns: [
       "session_created_at",
       "status",
@@ -89,6 +103,7 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
     path: "/api/public/metrics/bookings/scheduler",
     label: "online scheduler bookings",
     dateParams: CREATED_DATE_PARAMS,
+    dateKind: "date",
     defaultColumns: [
       "session_created_at",
       "booked_job_created_at",
@@ -110,6 +125,7 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
     path: "/api/public/metrics/bookings/technician-tgl",
     label: "technician TGL bookings",
     dateParams: CREATED_DATE_PARAMS,
+    dateKind: "date",
     defaultColumns: [
       "booked_at",
       "date",
@@ -129,12 +145,14 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
     path: "/api/public/metrics/bookings/referrer",
     label: "referrer (RGL) bookings",
     dateParams: CREATED_DATE_PARAMS,
+    dateKind: "date",
     defaultColumns: ["booked_at", "referrer_email", "st_job_id", "job_type", "customer_name", "appointment_date", "status"],
   },
   outbound_calls: {
     path: "/api/public/metrics/calls/outbound",
     label: "outbound CSR calls",
     dateParams: CREATED_DATE_PARAMS,
+    dateKind: "date",
     defaultColumns: [
       "call_placed_at",
       "agent_name",
@@ -159,6 +177,7 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
     path: "/api/public/metrics/utilization",
     label: "utilization board rows",
     dateParams: { start: "startDate", end: "endDate" },
+    dateKind: "date",
     // Live 2026-09-25: 31 inclusive days is accepted, 32 is a 400.
     maxRangeDays: 31,
     rowKey: (r) => [r.date, r.type, r.name, r.businessUnitId].map((v) => String(v ?? "")).join("|"),
@@ -177,9 +196,30 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
       "businessUnitId",
     ],
   },
+  text_messages: {
+    path: "/api/public/metrics/texts/messages",
+    label: "SMS messages",
+    dateParams: { start: "sentAtOrAfter", end: "sentBefore" },
+    dateKind: "timestamp",
+    defaultColumns: ["sent_at", "sender", "agent_name", "customer_phone", "assistant_phone", "interaction_id"],
+  },
 };
 
 export const UTILIZATION_PATH = REPORT_INFO.utilization.path;
+export const INTERACTIONS_PATH = REPORT_INFO.interactions.path;
+export const TEXT_MESSAGES_PATH = REPORT_INFO.text_messages.path;
+
+/**
+ * The one path outside PATH_PREFIX the client may call: the SMS consent
+ * export (spec v1.4.0). Exactly this path, no subpaths. Cursor-paged.
+ */
+export const SMS_CONSENT_PATH = "/api/public/sms-consent";
+
+/** Widest creation window (inclusive days) interactions accept with activitySince (live 2026-12-02). */
+export const ACTIVITY_SINCE_MAX_DAYS = 45;
+
+/** Text modalities, the only ones activitySince applies to. */
+export const TEXT_MODALITIES: readonly Modality[] = ["inbound_text", "recapture_text"];
 
 /** Per-row hour and job fields on utilization, which sum across days. */
 export const UTILIZATION_SUM_FIELDS = ["jobs", "jobHours", "shiftHours", "nonJobHours", "availableHours"] as const;

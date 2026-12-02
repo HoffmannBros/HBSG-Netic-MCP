@@ -1,4 +1,4 @@
-import { MAX_PAGE_SIZE, NeticApiError, NeticRequestError, type Envelope, type NeticClient, type QueryParams, type Row } from "./client.js";
+import { NeticApiError, NeticRequestError, pageCapFor, type Envelope, type NeticClient, type QueryParams, type Row } from "./client.js";
 import { halveRange, inclusiveDays, splitRange } from "./dates.js";
 import { REPORT_INFO, type Report } from "./endpoints.js";
 
@@ -11,6 +11,26 @@ export interface WalkOptions {
   filter?: ((row: Row) => boolean) | undefined;
   /** Receive matching rows page by page instead of accumulating them (exports, counts). */
   onRows?: ((rows: Row[]) => Promise<void> | void) | undefined;
+  /**
+   * Most page requests in flight at once. Omitted: 4 when the effective
+   * pageSize is 1000 or less (transcript and summary pages), else 1. Rows are
+   * still emitted in page order.
+   */
+  concurrency?: number | undefined;
+}
+
+/** Default in-flight page requests for small pages (live 2026-12-02: 4 and 6 in parallel on nash, no 429). */
+export const DEFAULT_SMALL_PAGE_CONCURRENCY = 4;
+const SMALL_PAGE_SIZE = 1000;
+
+/** pageSize clamped to 1..pageCapFor(path, params). */
+export function effectivePageSize(path: string, params: QueryParams, requested: number): number {
+  return Math.min(pageCapFor(path, params), Math.max(1, Math.floor(requested)));
+}
+
+function concurrencyFor(pageSize: number, requested: number | undefined): number {
+  if (requested !== undefined) return Math.max(1, Math.floor(requested));
+  return pageSize <= SMALL_PAGE_SIZE ? DEFAULT_SMALL_PAGE_CONCURRENCY : 1;
 }
 
 export interface WalkResult {
@@ -47,11 +67,21 @@ export async function walkPages(client: NeticClient, path: string, params: Query
   return out;
 }
 
-/** walkPages, filling `out` page by page so a caller still has what came before a failed page. */
+/**
+ * walkPages, filling `out` page by page so a caller still has what came before
+ * a failed page. With concurrency above 1, page 1 is fetched alone to learn
+ * totalPages, then up to `concurrency` pages are in flight at once. Pages are
+ * consumed strictly in order, so rows, hasMore, scanned, and totalRecords
+ * match a sequential walk; a failed page throws after the pages before it.
+ * New pages stop being issued once maxRows matching rows are certain.
+ */
 async function walkInto(client: NeticClient, path: string, params: QueryParams, opts: WalkOptions, out: WalkResult): Promise<void> {
-  const pageSize = Math.min(MAX_PAGE_SIZE, Math.max(1, Math.floor(opts.pageSize)));
-  for (let page = 1; ; page += 1) {
-    const env = await client.getPage(path, { ...params, page, pageSize });
+  const pageSize = effectivePageSize(path, params, opts.pageSize);
+  const concurrency = concurrencyFor(pageSize, opts.concurrency);
+  const fetchPage = (page: number) => client.getPage(path, { ...params, page, pageSize });
+
+  /** Take one page, in order. False when the walk is over. */
+  const consume = async (env: Envelope, page: number): Promise<boolean> => {
     if (page === 1) out.extras = envelopeExtras(env);
     out.pages += 1;
     out.totalRecords = env.pagination.totalRecords ?? out.totalRecords;
@@ -68,19 +98,60 @@ async function walkInto(client: NeticClient, path: string, params: QueryParams, 
     const apiHasMore = env.pagination.hasMore === true && env.data.length > 0;
     if (hits.length > kept.length) {
       out.hasMore = true;
-      break;
+      return false;
     }
-    if (!apiHasMore) break;
+    if (!apiHasMore) return false;
     if (out.matched >= opts.maxRows) {
       out.hasMore = true;
-      break;
+      return false;
     }
+    return true;
+  };
+
+  const first = await fetchPage(1);
+  if (!(await consume(first, 1))) return;
+
+  // Pages issued ahead of time: only up to totalPages from page 1. Past that
+  // (an API that reports more pages later), the walk goes on one page at a time.
+  const totalPages = first.pagination.totalPages;
+  const lastAhead = concurrency > 1 && Number.isInteger(totalPages) && totalPages > 1 ? totalPages : 1;
+  const totalRecords = first.pagination.totalRecords;
+  const inflight = new Map<number, Promise<Envelope>>();
+  let next = 2;
+  // Matching rows that are certain once every issued page arrives. Only
+  // known without a filter, from totalRecords; with one, only what is in hand.
+  const certain = (): number => {
+    if (opts.filter || !Number.isFinite(totalRecords)) return out.matched;
+    let n = out.matched;
+    for (const p of inflight.keys()) n += Math.max(0, Math.min(pageSize, totalRecords - (p - 1) * pageSize));
+    return n;
+  };
+  const topUp = () => {
+    while (inflight.size < concurrency && next <= lastAhead && certain() < opts.maxRows) {
+      const req = fetchPage(next);
+      // Abandoned when the walk ends early or an earlier page fails; never unhandled.
+      req.catch(() => {});
+      inflight.set(next, req);
+      next += 1;
+    }
+  };
+
+  for (let page = 2; ; page += 1) {
+    topUp();
+    let req = inflight.get(page);
+    if (req) {
+      inflight.delete(page);
+    } else {
+      req = fetchPage(page);
+      next = Math.max(next, page + 1);
+    }
+    if (!(await consume(await req, page))) return;
   }
 }
 
-/** Fetch exactly one page, for callers that page by hand. */
+/** Fetch exactly one page, for callers that page by hand. pageSize is clamped to pageCapFor. */
 export async function singlePage(client: NeticClient, path: string, params: QueryParams, page: number, pageSize: number, filter?: (row: Row) => boolean): Promise<WalkResult> {
-  const env = await client.getPage(path, { ...params, page, pageSize });
+  const env = await client.getPage(path, { ...params, page, pageSize: effectivePageSize(path, params, pageSize) });
   const rows = filter ? env.data.filter(filter) : env.data;
   return {
     rows,
@@ -276,4 +347,56 @@ export async function singleRangePage(
   }
   const r = await singlePage(client, info.path, params, page, pageSize, filter);
   return { ...r, chunks: 1, chunksPlanned: 1, duplicates: 0, splitAfterError: 0, repeatsDropped: 0 };
+}
+
+export interface CursorWalkOptions {
+  /** Rows per request (the API's `limit`), 1 to 5000. */
+  limit: number;
+  /** Stop once this many rows are collected. `Infinity` follows every cursor. */
+  maxRows: number;
+}
+
+export interface CursorWalkResult {
+  rows: Row[];
+  /** True when rows exist that this walk did not return. */
+  hasMore: boolean;
+  /** Rows the API returned, including any past maxRows on the last page. */
+  scanned: number;
+  pages: number;
+}
+
+/**
+ * Follow a cursor-paged endpoint (sms-consent: `{data, pagination: {limit,
+ * hasMore, nextCursor}}`) from the first page while `hasMore`, passing each
+ * `nextCursor` back as `cursor`, until it ends or `maxRows` rows are in hand.
+ */
+export async function walkCursor(client: NeticClient, path: string, params: QueryParams, opts: CursorWalkOptions): Promise<CursorWalkResult> {
+  const out: CursorWalkResult = { rows: [], hasMore: false, scanned: 0, pages: 0 };
+  const limit = Math.min(5000, Math.max(1, Math.floor(opts.limit)));
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (;;) {
+    const body = await client.get<unknown>(path, { ...params, limit, cursor });
+    const env = body as { data?: unknown; pagination?: { hasMore?: unknown; nextCursor?: unknown } } | null;
+    if (!env || typeof env !== "object" || !Array.isArray(env.data) || !env.pagination || typeof env.pagination !== "object") {
+      throw new NeticApiError(200, "Response is not the {data, pagination} cursor envelope the spec promises.", client.tenant, path, "");
+    }
+    const data = env.data as Row[];
+    out.pages += 1;
+    out.scanned += data.length;
+    const room = opts.maxRows - out.rows.length;
+    out.rows.push(...(data.length > room ? data.slice(0, room) : data));
+    const nextCursor = typeof env.pagination.nextCursor === "string" && env.pagination.nextCursor !== "" ? env.pagination.nextCursor : undefined;
+    const apiHasMore = env.pagination.hasMore === true && nextCursor !== undefined;
+    if (data.length > room || (apiHasMore && out.rows.length >= opts.maxRows)) {
+      out.hasMore = true;
+      return out;
+    }
+    if (!apiHasMore) return out;
+    if (seen.has(nextCursor)) {
+      throw new NeticApiError(200, `The API returned the same nextCursor twice; stopped after ${out.pages} page(s) to avoid a loop.`, client.tenant, path, "");
+    }
+    seen.add(nextCursor);
+    cursor = nextCursor;
+  }
 }
