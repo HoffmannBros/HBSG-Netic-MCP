@@ -1,8 +1,13 @@
 # Requests for Netic
 
-Draft asks for the Netic team. Justin sends them; nothing here has gone to Netic yet.
+Draft asks for the Netic team. Justin sends them. Status as of 2026-12-02: asks 1 and 3 are
+delivered in spec v1.4.0; 2, 4, and 5 are open.
 
 ## 1. Inbound AI call transcripts in the Reports Export API
+
+**Delivered 2026-12-02 (spec v1.4.0):** `include_transcript=ai|all` adds `transcript` (and
+`postTransferTranscript` with `all`), and `include_summary=true` adds `callSummary`; live on
+all four tenants (`docs/netic-api.md`, 2026-12-02).
 
 The spec says `/api/public/metrics/interactions` returns "the same rows as the dashboard
 Drill Down CSV export." The Calls Drill Down CSV has an `AI Call Transcript` column, but the
@@ -28,6 +33,9 @@ Add the interaction `id` (the API's UUID) to the Calls and Texts Drill Down expo
 join to the API exactly. Phone plus minute and ServiceTitan call id both repeat.
 
 ## 3. Inbound text conversations
+
+**Delivered 2026-12-02 (spec v1.4.0):** `include_transcript` on the text modalities adds the
+thread as `transcript`, and `/api/public/metrics/texts/messages` returns one row per message.
 
 The Texts Drill Down CSV and `modality=inbound_text` / `recapture_text` rows carry no message
 content. Same ask as 1 for text threads.

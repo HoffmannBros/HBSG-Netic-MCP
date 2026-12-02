@@ -1,32 +1,42 @@
 # Netic Reports Export API
 
-Summary of `docs/vendor/netic-openapi.yaml` (OpenAPI 3.0.3, v1.0.0, received 2026-09-25),
-followed by dated live findings from `npm run probe`. Where they disagree, the live findings
-win.
+Summary of `docs/vendor/netic-openapi.yaml` (OpenAPI 3.0.4, "Netic Tenant Export API"
+v1.4.0, received 2026-12-02; it replaced v1.0.0 from 2026-09-25), followed by dated live
+findings from `npm run probe`. Where they disagree, the live findings win.
 
 ## From the spec
 
 - Base URL `https://app.netic.ai`. Every request sends `Authorization: Bearer <tenant JWT>`.
   Tokens are tenant-scoped and come from Netic onboarding.
-- **The same token authorizes `/api/public/metrics/web/leads`, which submits leads.** That
-  endpoint is not in the spec. The MCP refuses every path under `/api/public/metrics/web`.
-- All six report endpoints are `GET`. Each requires `createdOnOrAfter` and `createdBefore`
-  (YYYY-MM-DD, **both inclusive**, tenant local timezone) and takes optional `page` (1-based,
-  default 1) and `pageSize` (1 to 5000, default 100).
-- Success is always `{ data: [...], pagination: { page, pageSize, totalRecords, totalPages,
-  hasMore } }`.
+- **The same token authorizes `/api/public/metrics/web/leads`, which submits leads.** The
+  spec names that endpoint but does not describe it. The MCP refuses every path under
+  `/api/public/metrics/web`.
+- Every endpoint is `GET`. The six original report endpoints require `createdOnOrAfter` and
+  `createdBefore` (YYYY-MM-DD, **both inclusive**, tenant local timezone). Utilization takes
+  `startDate`/`endDate` instead, and text messages take ISO 8601 timestamps
+  `sentAtOrAfter` (inclusive) and `sentBefore` (**exclusive**), each with an offset or `Z`.
+  Report endpoints take optional `page` (1-based, default 1) and `pageSize` (1 to 5000,
+  default 100).
+- Report success is `{ data: [...], pagination: { page, pageSize, totalRecords, totalPages,
+  hasMore } }` (utilization adds `timeZone` and `snapshotAt`). SMS consent uses keyset
+  pagination instead: `cursor`/`limit` in, `pagination: { limit, hasMore, nextCursor }` out,
+  with no total.
 - Errors are `{ error, message?, details?: [{ field, message }], hint? }` with status 400
-  (bad parameters), 401 (missing or bad token), or 500.
-- The spec states no maximum date range and no rate limit.
+  (bad parameters), 401 (missing or bad token), or 500. SMS consent also documents 429.
+- The spec states no maximum date range, except utilization (31 days) and `activitySince`
+  (a 45-day creation window). It states no rate limit for the report endpoints.
 
 | Endpoint | Extra params | Rows |
 |---|---|---|
-| `/api/public/metrics/interactions` | `modality` (required): `call`, `inbound_text`, `recapture_text` | One per inbound interaction. `date` is `MM/dd/yyyy HH:mm` local. Row `modality` (`Call`/`Text`) is the outcome channel, not the request filter. `updatedAt` and `postTransferUpdatedAt` are incremental-sync watermarks. ServiceTitan fields are null for non-ServiceTitan tenants. |
+| `/api/public/metrics/interactions` | `modality` (required): `call`, `inbound_text`, `recapture_text`. `include_transcript` (`ai`, `all`; caps `pageSize` at 100). `include_summary` (`true`; caps `pageSize` at 1000). `activitySince` (date-time, text modalities only, creation window at most 45 days) | One per inbound interaction, 42 keys on every row. `date` is `MM/dd/yyyy HH:mm` local; `dateTime` is also given. Row `modality` (`Call`/`Text`) is the outcome channel, not the request filter. `updatedAt` and `postTransferUpdatedAt` are incremental-sync watermarks. ServiceTitan fields are null for non-ServiceTitan tenants. With `include_transcript`: `transcript` (`Agent:`/`User:` lines for calls; customer and AI messages for texts, plus `Human agent:` lines with `all`) and, with `all`, `postTransferTranscript` (`Speaker N:` lines; null for texts). With `include_summary`: `callSummary`, `callSummaryIncludesHumanLeg`, `callSummaryUpdatedAt`. Text rows only: `textStatus` (`texting`, `handed_off`, `stopped`), `stoppedReason` (`booked`, `no_response`, `opted_out`, `other`, or null), `lastNeticMessageAt`, `lastTeamMessageAt`, `lastCustomerMessageAt`, `lastActivityAt`. |
 | `/api/public/metrics/bookings/technician-tgl` | none | ServiceTitan or Cargas shape. Empty for tenants without TGL. |
 | `/api/public/metrics/bookings/scheduler` | none | ServiceTitan or session-based shape. UTMs, click ids, landing page. |
 | `/api/public/metrics/scheduler/sessions` | none | Booked and abandoned sessions. Every value is a string. `status`, `last_step`, `booked_from` (`rwg`/`website`), `blocker_type`/`blocker_detail`, `marketing_source`, attribution. |
 | `/api/public/metrics/bookings/referrer` | none | RGL bookings. Empty for tenants without RGL. |
-| `/api/public/metrics/calls/outbound` | `format` (`csv` default, `json`), `agentId` (comma-separated ST agent ids) | Human CSR calls: summary, transcript (large), analysis (JSON string, empty for now). All values strings. |
+| `/api/public/metrics/calls/outbound` | `format` (`csv` default, `json`), `agentId` (comma-separated ST agent ids) | Human CSR calls: summary, transcript (large), analysis (JSON string). All values strings. |
+| `/api/public/metrics/texts/messages` | `sentAtOrAfter`, `sentBefore` (both required, ISO 8601 with offset; half-open window) in place of the created dates; `format` (`csv` default, `json`) | One per SMS message, inbound and outbound, oldest first: `interaction_id`, `customer_phone`, `assistant_phone`, `sent_at`, `sender` (`customer`, `ai`, `human_agent`), `agent_name` (set for `human_agent`). Phone-number SMS only; test conversations excluded. |
+| `/api/public/metrics/utilization` | `startDate`, `endDate` (required, at most 31 days) in place of the created dates; `snapshotDate`, `snapshotTime` | In the spec since v1.4.0. One per business unit or group per day; see the 2026-09-25 utilization findings. |
+| `/api/public/sms-consent` | `updatedSince`, `phoneNumber` (E.164), `serviceTitanCustomerId`, `cursor`, `limit` (default 1000, max 5000). No date range | Outside the metrics prefix. One per phone with a consent ledger event: `phoneNumber`, `serviceTitanCustomerId`, `globalSmsStatus` (`subscribed`, `opted_out`), `promotionalSmsStatus` (`opted_in`, `opted_out`, `unknown`), `fsmDoNotText` (boolean or null), `lastConsentEvent` (`eventType`, `occurredAt`, `sourceType`, `marketingType`), `updatedAt`. |
 
 The intro docx (`docs/vendor/netic-openapi-intro.docx`) flags `createdBefore` as possibly
 exclusive; the spec says inclusive, and the probe checks it.
@@ -165,6 +175,10 @@ range. Counts only; the CSV carries PII and stays out of the repo.
 
 ### 2026-09-30, inbound call transcripts (stl and nash, GET only)
 
+**Superseded on 2026-12-02:** spec v1.4.0 added `include_transcript` and `include_summary`
+to `/interactions`, and both work live (see the 2026-12-02 section). The CSV findings below
+still describe the Drill Down export.
+
 A Cowork answer said Netic keeps no inbound call transcripts. The Hub UI shows them, so we
 probed. Counts only; transcripts carry PII and stay out of the repo.
 
@@ -219,3 +233,60 @@ probed. Counts only; transcripts carry PII and stay out of the repo.
 - **Long interaction ranges** at pageSize 1: stl 31 d 3.3 s, 92 d 14 s, 366 d 89 s; nash
   366 d 45 s, 731 d 219 s (past the 120 s client timeout, landed on a retry). Latency grows
   faster than the range, so 31-day windows would be quicker than one long request.
+
+### 2026-12-02, spec v1.4.0 (nash by hand, then `npm run probe` on all four tenants)
+
+Spot checks on nash from a scratch script (counts and timings only), then the probe on all
+four tenants for the window 2026-11-25 to 2026-12-01 (texts/messages: the UTC day
+2026-12-01).
+
+- **No drift against v1.4.0.** Interaction rows match the spec on every tenant and modality:
+  the 14 columns that were undocumented since 2026-09-25 are now in the spec, plus `dateTime`
+  and `serviceTitanBookingId`. Call rows have 42 keys; text rows 48 (42 plus the six text-only
+  fields), 50 with `include_transcript=all`. Without `include_transcript` or
+  `include_summary`, no interaction row carries a transcript or summary key. Utilization,
+  TGL, scheduler bookings, referrer, and outbound still match. Scheduler sessions still carry
+  the 21 keys the description does not name (as on 2026-09-25).
+- **Call transcripts.** `include_transcript=ai|all` adds `transcript` (`Agent:` and `User:`
+  lines); `all` also adds `postTransferTranscript` (`Speaker 0:`, `Speaker 1:` lines; null
+  when there was no live transfer). Nash coverage was 94 to 98 of every 100 calls in June,
+  September, and November 2026, and June had 46 post-transfer transcripts per 100, so history
+  goes back at least to 2026-06. Probe page of 100 (last week): transcripts on 96 (nash), 99
+  (stl), 97 (blue), 99 (ferg); post-transfer transcripts on 26, 23, 34, 35.
+- **Page cap with transcripts is 100.** `pageSize=101` with `include_transcript` returns 400
+  `{error: "Page size too large", message, maxPageSize: 100}` on every tenant. With
+  `include_summary=true` alone the cap is 1000 (`pageSize=1001` returns the same shape with
+  `maxPageSize: 1000`). This 400 has no `details` or `hint`.
+- **Transcript latency.** A 100-row transcript page took 2.5 to 4.3 s sequentially on nash
+  (about 285 KB for `ai`, 355 KB for `all`); the probe's pages took 0.3 to 1.0 s. Six pages
+  in parallel all returned 200 in 2.6 s total. Nash November has 3,532 calls (36 pages), about
+  100 s sequentially, past the MCP client's 60 s timeout, so a month needs parallel pages.
+- **Summaries.** `include_summary=true` adds `callSummary`, `callSummaryIncludesHumanLeg`, and
+  `callSummaryUpdatedAt`. pageSize 1000 with summaries took 2.9 s. They exist only from about
+  2026-11-18 (first on nash 2026-11-18 06:36 local): October and 11-01 to 11-15 had 0 of
+  1,000, 11-16 to 11-30 had 616 of 1,000 (129 covering the human leg). Probe page of 100: 96
+  to 99 with a summary on each tenant; `callSummaryIncludesHumanLeg` true on as many rows as
+  had a post-transfer transcript (26, 23, 34, 35).
+- **Text transcripts and status.** `modality=inbound_text&include_transcript=all` returned a
+  `transcript` on 99 of 100 nash November rows (nash November has 192 inbound texts), and on
+  every row in the probe (nash 22, stl 58, blue 15, ferg 10). Speaker labels are `Agent:`,
+  `User:`, and `Human agent:` (not `Customer:`/`AI:`); web-form leads also embed form lines
+  such as `Question:`, `Answer:`, `Phone:`, `Address:`. `postTransferTranscript` is null on
+  every text row. `textStatus` values seen: `texting`, `handed_off`, `stopped`;
+  `stoppedReason`: `booked`, `opted_out`, `other`, null (no `no_response` in the samples).
+- **`activitySince`** works on `inbound_text` (5 of 34 nash rows). A creation window over 45
+  days with it returns 400 `{error: "Date range too large", ..., maxWindowDays: 45}`.
+- **Text messages.** `/texts/messages` defaults to `text/csv` (header
+  `interaction_id,customer_phone,assistant_phone,sent_at,sender,agent_name`); `format=json`
+  returns the standard envelope with those six keys, all strings. `sender` is `ai`,
+  `customer`, or `human_agent`, and `agent_name` is filled exactly on `human_agent` rows.
+  2026-12-01 UTC: nash 612 messages over 330 interactions, stl 2,368 over 1,278, blue 298
+  over 204, ferg 179 over 98, each in one request of 0.1 to 0.6 s. Nash November: 17,201
+  messages; pageSize 5000 took 2.1 s. A bare date for `sentAtOrAfter`/`sentBefore` is 400
+  `Invalid datetime` per field, with a hint naming the params. Before v0.6.0 the client did
+  not force `format=json` here, so it failed with "Expected JSON but got text/csv".
+- **SMS consent.** `/api/public/sms-consent?limit=5` returns 200 on every tenant in 1.9 to
+  4.1 s: `data` rows with the seven spec keys (`lastConsentEvent` with its four keys) and a
+  cursor `pagination` of `{limit, hasMore, nextCursor}` with no total. All 20 sampled rows
+  were `globalSmsStatus` `subscribed`, `promotionalSmsStatus` `unknown`, `fsmDoNotText`
+  false. Before v0.6.0 the client refused this path (outside the metrics prefix).

@@ -1,26 +1,42 @@
-openapi: 3.0.3
+openapi: 3.0.4
 info:
-  title: Netic Reports Export API
+  title: Netic Tenant Export API
   description: |
-    Tenant-scoped, read-only API for exporting the same data available as CSV
-    downloads in the Netic dashboard. Designed for customers to programmatically
-    pull interaction and booking data.
+    Tenant-scoped, read-only API for programmatically exporting Netic data —
+    dashboard report rows (interactions, bookings, utilization) and SMS consent
+    for syncing into an external CRM or marketing tool.
 
     ## Authentication
     All requests require a Bearer token in the `Authorization` header. Tokens are
     tenant-scoped JWTs provided by Netic during onboarding — the same token used
-    for the Web Leads endpoint (`/api/public/metrics/web/leads`).
+    for the Web Leads endpoint (`/api/public/metrics/web/leads`). Multi-brand
+    accounts call once per tenant token.
 
-    ## Date filtering
-    All report endpoints require an inclusive date range via `createdOnOrAfter`
-    and `createdBefore` (both `YYYY-MM-DD`). Both bounds are inclusive of the full
+    ## Report endpoints (metrics)
+    Report endpoints require an inclusive date range via `createdOnOrAfter` and
+    `createdBefore` (both `YYYY-MM-DD`). Both bounds are inclusive of the full
     day in the tenant's local timezone, so results match the calendar dates a
-    tenant sees in the dashboard.
+    tenant sees in the dashboard. The Utilization endpoint is the exception: it
+    measures days rather than records, so it takes `startDate` and `endDate`.
+    The Text Messages endpoint takes ISO 8601 timestamps with an offset instead,
+    `sentAtOrAfter` (inclusive) and `sentBefore` (exclusive).
+    Report results are paginated with `page` (default 1) and `pageSize`
+    (default 100, max 5000).
 
-    ## Pagination
-    Results are paginated with `page` (default 1) and `pageSize` (default 100,
-    max 5000). Every response includes a `pagination` object.
-  version: 1.0.0
+    ## SMS consent sync
+    `GET /api/public/sms-consent` returns one row per customer phone that has a
+    real consent ledger event (`lastConsentEvent` is always present), with global
+    and promotional SMS status. Use no filters for a full backfill (follow
+    `pagination.nextCursor` until `hasMore` is false), then pass `updatedSince`
+    with your watermark for incremental sync. Upsert by `phoneNumber` within the
+    tenant. Consent pages use keyset pagination (`cursor` / `limit`), not
+    `page` / `pageSize`.
+
+    Exclude a phone from campaign SMS when `globalSmsStatus` is `opted_out`,
+    `promotionalSmsStatus` is `opted_out`, or optionally `fsmDoNotText` is true.
+    Treat `promotionalSmsStatus` `unknown` as not consented — only `opted_in`
+    is affirmative promotional consent.
+  version: 1.4.0
 
 servers:
   - url: https://app.netic.ai
@@ -39,13 +55,51 @@ paths:
       security:
         - BearerAuth: []
       parameters:
-        - $ref: '#/components/parameters/Modality'
-        - $ref: '#/components/parameters/CreatedOnOrAfter'
-        - $ref: '#/components/parameters/CreatedBefore'
-        - $ref: '#/components/parameters/Page'
-        - $ref: '#/components/parameters/PageSize'
+        - $ref: "#/components/parameters/Modality"
+        - $ref: "#/components/parameters/CreatedOnOrAfter"
+        - $ref: "#/components/parameters/CreatedBefore"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+        - name: include_transcript
+          in: query
+          required: false
+          description: |
+            `ai` adds `transcript` to each row: the AI conversation for a call, or the customer
+            and AI messages for a text. `all` also adds your team's side: `postTransferTranscript`
+            (the conversation with your team after a live transfer, always null for texts), and
+            for texts, the messages your team sent from Hub, inside `transcript`. Both are null
+            when there is none. With either value,
+            `pageSize` is capped at 100; a larger page returns 400 with `maxPageSize`.
+          schema:
+            type: string
+            enum: [ai, all]
+        - name: include_summary
+          in: query
+          required: false
+          description: |
+            `true` adds `callSummary` to each row. With `true`, `pageSize` is capped at 1000
+            (100 when include_transcript is also set); a larger page returns 400 with `maxPageSize`.
+          schema:
+            type: string
+            enum: ["true", "false"]
+        - name: activitySince
+          in: query
+          required: false
+          description: |
+            `inbound_text` and `recapture_text` only. Returns only rows whose `lastActivityAt`
+            is at or after this instant, for incremental pulls. Pass the time of your previous
+            pull minus 15 minutes: data can take a few minutes to reach this endpoint, and the
+            overlap catches late arrivals (upsert by `id`). Keep `createdOnOrAfter` far enough
+            back to cover leads still in follow-up. The creation window (`createdOnOrAfter` to
+            `createdBefore`, inclusive) may span at most 45 days; a wider or inverted window or
+            a call modality returns 400. Pagination totals count the filtered rows. A lead can
+            turn `stopped` between two page requests, so fetch all pages of one pull promptly.
+          schema:
+            type: string
+            format: date-time
+            example: "2026-11-20T15:00:00Z"
       responses:
-        '200':
+        "200":
           description: Interaction rows retrieved successfully
           content:
             application/json:
@@ -56,15 +110,15 @@ paths:
                   data:
                     type: array
                     items:
-                      $ref: '#/components/schemas/InteractionRow'
+                      $ref: "#/components/schemas/InteractionRow"
                   pagination:
-                    $ref: '#/components/schemas/PaginationMeta'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/ServerError'
+                    $ref: "#/components/schemas/PaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/public/metrics/bookings/technician-tgl:
     get:
@@ -80,12 +134,12 @@ paths:
       security:
         - BearerAuth: []
       parameters:
-        - $ref: '#/components/parameters/CreatedOnOrAfter'
-        - $ref: '#/components/parameters/CreatedBefore'
-        - $ref: '#/components/parameters/Page'
-        - $ref: '#/components/parameters/PageSize'
+        - $ref: "#/components/parameters/CreatedOnOrAfter"
+        - $ref: "#/components/parameters/CreatedBefore"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
       responses:
-        '200':
+        "200":
           description: Technician TGL booking rows retrieved successfully
           content:
             application/json:
@@ -97,16 +151,16 @@ paths:
                     type: array
                     items:
                       oneOf:
-                        - $ref: '#/components/schemas/TechnicianTglServiceTitanRow'
-                        - $ref: '#/components/schemas/TechnicianTglCargasRow'
+                        - $ref: "#/components/schemas/TechnicianTglServiceTitanRow"
+                        - $ref: "#/components/schemas/TechnicianTglCargasRow"
                   pagination:
-                    $ref: '#/components/schemas/PaginationMeta'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/ServerError'
+                    $ref: "#/components/schemas/PaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/public/metrics/bookings/scheduler:
     get:
@@ -121,12 +175,12 @@ paths:
       security:
         - BearerAuth: []
       parameters:
-        - $ref: '#/components/parameters/CreatedOnOrAfter'
-        - $ref: '#/components/parameters/CreatedBefore'
-        - $ref: '#/components/parameters/Page'
-        - $ref: '#/components/parameters/PageSize'
+        - $ref: "#/components/parameters/CreatedOnOrAfter"
+        - $ref: "#/components/parameters/CreatedBefore"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
       responses:
-        '200':
+        "200":
           description: Scheduler booked job rows retrieved successfully
           content:
             application/json:
@@ -138,16 +192,16 @@ paths:
                     type: array
                     items:
                       oneOf:
-                        - $ref: '#/components/schemas/SchedulerBookedJobServiceTitanRow'
-                        - $ref: '#/components/schemas/SchedulerBookedJobSessionRow'
+                        - $ref: "#/components/schemas/SchedulerBookedJobServiceTitanRow"
+                        - $ref: "#/components/schemas/SchedulerBookedJobSessionRow"
                   pagination:
-                    $ref: '#/components/schemas/PaginationMeta'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/ServerError'
+                    $ref: "#/components/schemas/PaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/public/metrics/scheduler/sessions:
     get:
@@ -163,12 +217,12 @@ paths:
       security:
         - BearerAuth: []
       parameters:
-        - $ref: '#/components/parameters/CreatedOnOrAfter'
-        - $ref: '#/components/parameters/CreatedBefore'
-        - $ref: '#/components/parameters/Page'
-        - $ref: '#/components/parameters/PageSize'
+        - $ref: "#/components/parameters/CreatedOnOrAfter"
+        - $ref: "#/components/parameters/CreatedBefore"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
       responses:
-        '200':
+        "200":
           description: Scheduler session rows retrieved successfully
           content:
             application/json:
@@ -179,15 +233,15 @@ paths:
                   data:
                     type: array
                     items:
-                      $ref: '#/components/schemas/SchedulerSessionRow'
+                      $ref: "#/components/schemas/SchedulerSessionRow"
                   pagination:
-                    $ref: '#/components/schemas/PaginationMeta'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/ServerError'
+                    $ref: "#/components/schemas/PaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/public/metrics/bookings/referrer:
     get:
@@ -202,12 +256,12 @@ paths:
       security:
         - BearerAuth: []
       parameters:
-        - $ref: '#/components/parameters/CreatedOnOrAfter'
-        - $ref: '#/components/parameters/CreatedBefore'
-        - $ref: '#/components/parameters/Page'
-        - $ref: '#/components/parameters/PageSize'
+        - $ref: "#/components/parameters/CreatedOnOrAfter"
+        - $ref: "#/components/parameters/CreatedBefore"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
       responses:
-        '200':
+        "200":
           description: Referrer booking rows retrieved successfully
           content:
             application/json:
@@ -218,15 +272,15 @@ paths:
                   data:
                     type: array
                     items:
-                      $ref: '#/components/schemas/ReferrerBookingRow'
+                      $ref: "#/components/schemas/ReferrerBookingRow"
                   pagination:
-                    $ref: '#/components/schemas/PaginationMeta'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/ServerError'
+                    $ref: "#/components/schemas/PaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
 
   /api/public/metrics/calls/outbound:
     get:
@@ -244,14 +298,14 @@ paths:
       security:
         - BearerAuth: []
       parameters:
-        - $ref: '#/components/parameters/CreatedOnOrAfter'
-        - $ref: '#/components/parameters/CreatedBefore'
-        - $ref: '#/components/parameters/Format'
-        - $ref: '#/components/parameters/AgentId'
-        - $ref: '#/components/parameters/Page'
-        - $ref: '#/components/parameters/PageSize'
+        - $ref: "#/components/parameters/CreatedOnOrAfter"
+        - $ref: "#/components/parameters/CreatedBefore"
+        - $ref: "#/components/parameters/Format"
+        - $ref: "#/components/parameters/AgentId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
       responses:
-        '200':
+        "200":
           description: Outbound call transcript rows retrieved successfully
           content:
             text/csv:
@@ -266,15 +320,264 @@ paths:
                   data:
                     type: array
                     items:
-                      $ref: '#/components/schemas/OutboundCallTranscriptRow'
+                      $ref: "#/components/schemas/OutboundCallTranscriptRow"
                   pagination:
-                    $ref: '#/components/schemas/PaginationMeta'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/ServerError'
+                    $ref: "#/components/schemas/PaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
+
+  /api/public/metrics/texts/messages:
+    get:
+      operationId: getTextMessages
+      summary: SMS messages
+      description: |
+        One row per SMS message, inbound and outbound, sent in the half-open window
+        `[sentAtOrAfter, sentBefore)`. Rows are ordered oldest first, with ties
+        broken by message id, so pages never overlap or skip a message. Only
+        phone-number SMS is included. Messages from test conversations are
+        excluded. Returns CSV by default, or the standard JSON envelope with
+        `format=json`. Both formats share one paginated query, so a CSV response is
+        bounded by `pageSize` (max 5000). Page through the window to pull
+        everything.
+      tags:
+        - Texts
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/SentAtOrAfter"
+        - $ref: "#/components/parameters/SentBefore"
+        - $ref: "#/components/parameters/Format"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+      responses:
+        "200":
+          description: Text message rows retrieved successfully
+          content:
+            text/csv:
+              schema:
+                type: string
+                description: CSV export (header row + one row per message).
+                example: |
+                  interaction_id,customer_phone,assistant_phone,sent_at,sender,agent_name
+                  3f2b9c1e-8a4d-4f6e-9b2a-1c5d7e8f9a0b,+17025551234,+17025550000,2026-11-01T15:04:05.000Z,customer,
+                  3f2b9c1e-8a4d-4f6e-9b2a-1c5d7e8f9a0b,+17025551234,+17025550000,2026-11-01T15:04:09.000Z,ai,
+                  3f2b9c1e-8a4d-4f6e-9b2a-1c5d7e8f9a0b,+17025551234,+17025550000,2026-11-01T15:20:41.000Z,human_agent,Jane Doe
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TextMessageRow"
+                  pagination:
+                    $ref: "#/components/schemas/PaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
+
+  /api/public/metrics/utilization:
+    get:
+      operationId: getUtilization
+      summary: Utilization Board by day
+      description: |
+        Returns one row per business unit (and per tenant-configured business unit
+        group) per day, with the same figures as the dashboard "Utilization Board"
+        CSV export. The range may cover past days, future days, or both, up to 31
+        days. It uses `startDate` and `endDate` rather than `createdOnOrAfter` and
+        `createdBefore`, because it filters by the day being measured, not by when
+        a record was created.
+
+        Without a snapshot, the figures are live. With `snapshotDate` (and
+        optionally `snapshotTime`), the figures show the board as it stood at that
+        moment: only shifts, non-job events, and jobs that existed by then are
+        counted. This matches the board's snapshot picker. For example,
+        `snapshotDate=2026-03-02&snapshotTime=08:00` with the range
+        `2026-03-02..2026-03-09` shows how booked the coming week looked at 8am on
+        March 2.
+      tags:
+        - Capacity
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: startDate
+          in: query
+          required: true
+          description: First day to measure, inclusive (tenant's local timezone, YYYY-MM-DD).
+          schema:
+            type: string
+            format: date
+            example: "2026-03-02"
+        - name: endDate
+          in: query
+          required: true
+          description: Last day to measure, inclusive. At most 31 days after `startDate`.
+          schema:
+            type: string
+            format: date
+            example: "2026-03-09"
+        - name: snapshotDate
+          in: query
+          required: false
+          description: >-
+            Reconstruct the figures as of this day (tenant's local timezone). Omitted
+            means live. Must not be a day that has not started yet.
+          schema:
+            type: string
+            format: date
+            example: "2026-03-02"
+        - name: snapshotTime
+          in: query
+          required: false
+          description: >-
+            Time of day for the snapshot, 24-hour `HH:mm` in the tenant's timezone.
+            Requires `snapshotDate`. Omitted means the end of `snapshotDate`. A time
+            that has not happened yet is clamped to now.
+          schema:
+            type: string
+            pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+            example: "08:00"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+      responses:
+        "200":
+          description: Utilization rows retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination, timeZone, snapshotAt]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/UtilizationRow"
+                  pagination:
+                    $ref: "#/components/schemas/PaginationMeta"
+                  timeZone:
+                    type: string
+                    description: The tenant's IANA timezone, used for every date and time above.
+                    example: America/Chicago
+                  snapshotAt:
+                    type: string
+                    format: date-time
+                    nullable: true
+                    description: The instant the figures were reconstructed as of. Null when live.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/ServerError"
+
+  /api/public/sms-consent:
+    get:
+      operationId: listSmsConsent
+      summary: SMS consent sync export
+      description: |
+        Returns one row per customer phone that has a consent ledger event for
+        the authenticated tenant, with global SMS status, promotional SMS
+        status, optional ServiceTitan Do Not Text, and the most recent consent
+        event (`lastConsentEvent` is always set). Phones with no opt-in/opt-out
+        history are omitted.
+
+        **Full export:** omit filters and page with `cursor` until `hasMore` is
+        false. **Incremental sync:** pass `updatedSince` set to the max
+        `updatedAt` from the prior pull. **Spot lookup:** filter by
+        `phoneNumber` and/or `serviceTitanCustomerId`.
+
+        Upsert key within a tenant: `phoneNumber`.
+
+        Exclude from campaign SMS when:
+        1. `globalSmsStatus` is `opted_out`, or
+        2. `promotionalSmsStatus` is `opted_out`, or
+        3. optionally `fsmDoNotText` is `true`.
+
+        Treat `promotionalSmsStatus` `unknown` as not consented.
+      tags:
+        - Consent
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: updatedSince
+          in: query
+          required: false
+          description: >
+            ISO-8601 timestamp. Only rows with `updatedAt` greater than or equal
+            to this value are returned.
+          schema:
+            type: string
+            format: date-time
+            example: "2026-03-01T00:00:00.000Z"
+        - name: phoneNumber
+          in: query
+          required: false
+          description: Customer phone in E.164 format.
+          schema:
+            type: string
+            example: "+17735551234"
+        - name: serviceTitanCustomerId
+          in: query
+          required: false
+          description: ServiceTitan customer id.
+          schema:
+            type: integer
+            example: 12345678
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque keyset cursor from a previous response's `pagination.nextCursor`.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Page size (default 1000, max 5000).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 5000
+            default: 1000
+      responses:
+        "200":
+          description: Consent rows retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/SmsConsentRow"
+                  pagination:
+                    $ref: "#/components/schemas/CursorPaginationMeta"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+        "500":
+          $ref: "#/components/responses/ServerError"
 
 components:
   securitySchemes:
@@ -301,7 +604,7 @@ components:
       schema:
         type: string
         format: date
-        example: '2026-01-01'
+        example: "2026-01-01"
     CreatedBefore:
       name: createdBefore
       in: query
@@ -310,7 +613,29 @@ components:
       schema:
         type: string
         format: date
-        example: '2026-01-31'
+        example: "2026-01-31"
+    SentAtOrAfter:
+      name: sentAtOrAfter
+      in: query
+      required: true
+      description: >-
+        Inclusive start of the send-time window. ISO 8601 timestamp with a UTC
+        offset or `Z`; a bare date or a timestamp without an offset is rejected.
+      schema:
+        type: string
+        format: date-time
+        example: "2026-11-01T00:00:00Z"
+    SentBefore:
+      name: sentBefore
+      in: query
+      required: true
+      description: >-
+        Exclusive end of the send-time window. ISO 8601 timestamp with a UTC
+        offset or `Z`; must be later than `sentAtOrAfter`.
+      schema:
+        type: string
+        format: date-time
+        example: "2026-11-02T00:00:00Z"
     Page:
       name: page
       in: query
@@ -349,7 +674,7 @@ components:
         Ingestion is unaffected — it captures all outbound calls.
       schema:
         type: string
-        example: '123456,789012'
+        example: "123456,789012"
 
   responses:
     BadRequest:
@@ -357,13 +682,13 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ErrorResponse'
+            $ref: "#/components/schemas/ErrorResponse"
     Unauthorized:
       description: Missing or invalid authentication token
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ErrorResponse'
+            $ref: "#/components/schemas/ErrorResponse"
           example:
             error: Unauthorized
     ServerError:
@@ -371,7 +696,7 @@ components:
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ErrorResponse'
+            $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
     PaginationMeta:
@@ -393,6 +718,99 @@ components:
         hasMore:
           type: boolean
           example: true
+
+    CursorPaginationMeta:
+      type: object
+      description: Keyset pagination used by the SMS consent endpoint.
+      required: [limit, hasMore, nextCursor]
+      properties:
+        limit:
+          type: integer
+          example: 1000
+        hasMore:
+          type: boolean
+          example: true
+        nextCursor:
+          type: string
+          nullable: true
+          description: Pass as `cursor` on the next request when `hasMore` is true.
+
+    LastConsentEvent:
+      type: object
+      required: [eventType, occurredAt, sourceType, marketingType]
+      properties:
+        eventType:
+          type: string
+          enum: [opt_in, opt_out]
+        occurredAt:
+          type: string
+          format: date-time
+        sourceType:
+          type: string
+          description: Provenance of the event (e.g. text, online_scheduler, manual_dashboard).
+          example: text
+        marketingType:
+          type: string
+          example: promotional
+
+    SmsConsentRow:
+      type: object
+      required:
+        - phoneNumber
+        - serviceTitanCustomerId
+        - globalSmsStatus
+        - promotionalSmsStatus
+        - fsmDoNotText
+        - lastConsentEvent
+        - updatedAt
+      properties:
+        phoneNumber:
+          type: string
+          description: Customer phone in E.164 format. Upsert key within a tenant.
+          example: "+17735551234"
+        serviceTitanCustomerId:
+          type: integer
+          nullable: true
+          description: ServiceTitan customer id when known.
+          example: 12345678
+        globalSmsStatus:
+          type: string
+          enum: [subscribed, opted_out]
+          description: >
+            Netic's global SMS preference (STOP / do-not-contact). `subscribed`
+            means not globally blocked; `opted_out` means do not send any SMS
+            (transactional or promotional). Independent of promotional consent
+            and of ServiceTitan Do Not Text.
+        promotionalSmsStatus:
+          type: string
+          enum: [opted_in, opted_out, unknown]
+          description: >
+            Netic's marketing/promotional SMS consent only (separate from
+            global). `opted_in` = affirmative promo consent; `opted_out` =
+            promo denied or withdrawn; `unknown` = no grantable promotional
+            evidence — treat as not consented. A phone can be globally
+            `subscribed` and still promotional `unknown` or `opted_out`.
+        fsmDoNotText:
+          type: boolean
+          nullable: true
+          description: >
+            ServiceTitan's own Do Not Text flag for this phone (mirrored from
+            FSM), not Netic's consent ledger. `true`/`false` when resolvable;
+            null when unknown or not a ServiceTitan customer. Optional extra
+            suppression alongside Netic status.
+        lastConsentEvent:
+          $ref: "#/components/schemas/LastConsentEvent"
+          description: >
+            Most recent consent log event for this phone. Always present — phones
+            without a consent ledger event are omitted from the response.
+        updatedAt:
+          type: string
+          format: date-time
+          description: >
+            Timestamp of the latest consent ledger event for this phone
+            (same instant as `lastConsentEvent.occurredAt`). Use as the
+            incremental-sync watermark. Does not move on unrelated customer
+            record updates.
 
     ErrorResponse:
       type: object
@@ -441,7 +859,7 @@ components:
         call_placed_at:
           type: string
           description: When the call was placed (ISO 8601, tenant's local timezone).
-          example: '2026-07-03T09:15:00.000-07:00'
+          example: "2026-07-03T09:15:00.000-07:00"
         call_duration_seconds:
           type: string
         agent_id:
@@ -466,6 +884,45 @@ components:
             JSON-encoded analysis output (a JSONB blob written by the future
             analysis layer); empty until populated.
 
+    TextMessageRow:
+      type: object
+      description: >-
+        One SMS message. All cell values are strings (empty when absent) to match
+        the CSV export exactly.
+      required: [interaction_id, customer_phone, assistant_phone, sent_at, sender, agent_name]
+      properties:
+        interaction_id:
+          type: string
+          description: >-
+            Netic's id for the customer interaction (the text conversation) this
+            message belongs to. Empty when the message has no interaction.
+          example: 3f2b9c1e-8a4d-4f6e-9b2a-1c5d7e8f9a0b
+        customer_phone:
+          type: string
+          description: The customer's phone number (E.164).
+          example: "+17025551234"
+        assistant_phone:
+          type: string
+          description: The tenant's Netic phone number that sent or received the message (E.164).
+          example: "+17025550000"
+        sent_at:
+          type: string
+          format: date-time
+          description: When the message was sent or received (ISO 8601, UTC).
+          example: "2026-11-01T15:04:05.000Z"
+        sender:
+          type: string
+          enum: [customer, ai, human_agent]
+          description: >-
+            Who sent the message. `customer` for inbound messages. `human_agent`
+            for outbound messages sent by a person from the Netic dashboard. `ai`
+            for every other outbound message, including automated and campaign
+            sends.
+        agent_name:
+          type: string
+          description: The person's name when `sender` is `human_agent`; empty otherwise.
+          example: Jane Doe
+
     InteractionRow:
       type: object
       description: One inbound interaction row. ServiceTitan fields are null for non-ServiceTitan tenants.
@@ -480,29 +937,57 @@ components:
           format: date-time
           nullable: true
           description: >-
-            Last-updated timestamp (ISO 8601 UTC) from Netic's analytics record.
-            Null when the interaction has no associated analytics record.
-          example: '2026-01-15T17:42:00.000Z'
+            When Netic's internal reporting record for this interaction was last rebuilt (ISO
+            8601 UTC). It does not change when messages are sent or received; for text activity
+            use lastActivityAt. Null when the interaction has no associated analytics record.
+          example: "2026-01-15T17:42:00.000Z"
         postTransferUpdatedAt:
           type: string
           format: date-time
           nullable: true
           description: >-
-            Last time this row's post-interaction job attribution (Booked Live or
-            Booked Later) changed (ISO 8601 UTC). Null when no post-interaction job
-            has been attributed. Pair with updatedAt as the incremental-upsert
-            watermark: booked-later reconciliation moves this field, not updatedAt.
-          example: '2026-01-18T03:11:00.000Z'
+            When Netic's booking-attribution check last updated this row (ISO 8601 UTC). The
+            check runs on every interaction, transferred or not, looking for a matching job, so
+            this is set on most rows. It is not the time of any message. Booked-later
+            reconciliation moves this field, not updatedAt. Null before the check first runs.
+          example: "2026-01-18T03:11:00.000Z"
         tenant:
           type: string
           example: Acme Plumbing
         phoneNumber:
           type: string
-          example: '+17735551234'
+          example: "+17735551234"
         date:
           type: string
-          description: Interaction time in the tenant's timezone (MM/dd/yyyy HH:mm)
-          example: '01/15/2026 09:42'
+          description: >-
+            Interaction time in the tenant's timezone to the minute (MM/dd/yyyy HH:mm),
+            matching the dashboard CSV. Use dateTime to sort or join.
+          example: "01/15/2026 09:42"
+        dateTime:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            The same interaction time as ISO 8601 with milliseconds and the tenant's
+            UTC offset.
+          example: "2026-01-15T09:42:37.512-08:00"
+        callDurationAi:
+          type: string
+          nullable: true
+          description: Length of the conversation with Netic's AI (m:ss). Null for texts.
+          example: "3:12"
+        callDurationHuman:
+          type: string
+          nullable: true
+          description: >-
+            Length of the recorded conversation with your team after a live transfer
+            (m:ss). Null for texts and for calls that were not transferred.
+          example: "4:05"
+        callDurationTotal:
+          type: string
+          nullable: true
+          description: callDurationAi plus callDurationHuman (m:ss). Null for texts.
+          example: "7:17"
         leadStatus:
           type: string
           example: Lead
@@ -514,7 +999,7 @@ components:
           example: Appointment booked
         subReason:
           type: string
-          example: 'N/A'
+          example: "N/A"
         trade:
           type: string
           example: HVAC
@@ -523,16 +1008,108 @@ components:
           example: Estimate
         triagedJobType:
           type: string
+          description: >-
+            The job type Netic's AI identified for the request. Set whether or not a
+            job was booked; empty when the AI did not reach a job type.
           example: HVAC 6-10 Yr Demand
+        jobId:
+          type: string
+          nullable: true
+          description: >-
+            The job booked on this interaction itself (the ServiceTitan job id, or the
+            service order id for PestPac). That is the job Netic's AI booked, else the
+            job your team booked on the transferred call, else the job booked on a
+            Netic follow-up call. Null when none was booked on the interaction. A job
+            booked later from the same lead is in postTransferJobId, not here.
+          example: "123456789"
+        transferredTo:
+          type: string
+          nullable: true
+          description: >-
+            Who Netic's AI transferred the call to: the named person when there was
+            one, otherwise the department. Null when the call was not transferred.
+          example: Customer Care
+        transferNumber:
+          type: string
+          nullable: true
+          description: The number the transfer dialed (E.164). Null when the call was not transferred.
+          example: "+17735550100"
+        transferAnswered:
+          type: boolean
+          nullable: true
+          description: >-
+            Whether the transfer was picked up. Null when the call was not
+            transferred.
+        postTransferOutcome:
+          type: string
+          enum: ["", Booked Live, Booked Later, Booked Unconfirmed, Uncaptured Lead, Did Not Reach Human]
+          description: >-
+            What happened after Netic handed the lead off or the lead went unbooked.
+            Booked Live: a job was booked on the transferred call, or for CRMs
+            without a call-to-job link, within 30 minutes of the call and before the
+            customer's next call. Booked Later: the same customer had a job booked
+            within 7 days. Booked Unconfirmed: the conversation with your team reads
+            as a booking, but no job in your CRM is linked to it. Uncaptured Lead:
+            your team was reached and no job was found. Did Not Reach Human: the
+            transfer never reached your team. Empty when it does not apply, for
+            example when Netic's AI booked the job.
+          example: Booked Later
+        postTransferReason:
+          type: string
+          description: >-
+            Reason from Netic's classification of the conversation after the
+            transfer. Empty when there is none.
+        postTransferSubReason:
+          type: string
+          description: Sub-reason for postTransferReason. Empty when there is none.
+        postTransferJobId:
+          type: string
+          nullable: true
+          description: >-
+            ServiceTitan job id behind postTransferOutcome: the job booked on the
+            transferred call (Booked Live) or the job booked within 7 days (Booked
+            Later). Null otherwise. For Booked Live this can equal jobId.
+          example: "123456790"
+        postTransferJobType:
+          type: string
+          description: ServiceTitan job type name of postTransferJobId. Empty when there is none.
+          example: HVAC Service
+        bookedByOther:
+          type: boolean
+          description: >-
+            True when Netic found that the same customer, matched by phone number,
+            booked a job through another channel shortly after this interaction.
+            This match is not run for every interaction, so false means no match was
+            found, not that the customer did not book.
+        bookedByOtherJobId:
+          type: string
+          nullable: true
+          description: ServiceTitan job id of the bookedByOther booking. Null when there is none.
+          example: "123456791"
         serviceTitanCallId:
           type: string
           nullable: true
+        serviceTitanBookingId:
+          type: string
+          nullable: true
+          description: >-
+            ServiceTitan booking the lead arrived as (for example an affiliate lead or
+            web form posted to ServiceTitan), as sent to Netic with the lead. Netic
+            also stamps it on the job it books for that lead. Null for calls and for
+            leads that did not arrive as a ServiceTitan booking.
+          example: "123456800"
         serviceTitanCampaignId:
           type: string
           nullable: true
+          description: >-
+            ServiceTitan marketing campaign id. For calls, the campaign on the
+            ServiceTitan call record. For inbound text, the campaign on the booked
+            job when present; otherwise the widget form integrationCampaignId, then
+            the session state's campaignId. Null when none resolve.
         serviceTitanCampaignName:
           type: string
           nullable: true
+          description: Display name of serviceTitanCampaignId from the synced ServiceTitan campaign catalog.
 
         modality:
           type: string
@@ -577,6 +1154,90 @@ components:
           type: string
           nullable: true
           description: Digital lead utm_id attribution, null when unavailable.
+        transcript:
+          type: string
+          nullable: true
+          description: Only with include_transcript=ai or all. For a call, the AI conversation, one "Agent:" or "User:" line per turn. For a text, the customer and AI messages; with include_transcript=all, also "Human agent:" lines for messages your team sent from Hub. Null when there is none.
+        postTransferTranscript:
+          type: string
+          nullable: true
+          description: Only with include_transcript=all. The conversation after a live transfer, one "Speaker N:" line per turn; null when the call was not transferred or the transfer leg has no transcript.
+        callSummary:
+          type: string
+          nullable: true
+          description: Only with include_summary=true. A summary of the call, including what happened after a transfer when available. The AI part is shown while the full summary is unavailable. Null for non-call rows and for calls without a summary.
+        callSummaryIncludesHumanLeg:
+          type: boolean
+          nullable: true
+          description: Only with include_summary=true. True if the summary covers the recording after a live transfer, including voicemail. Null when there is no summary.
+        callSummaryUpdatedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Only with include_summary=true. When the returned summary was written. Null when there is no summary.
+        lastNeticMessageAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Text modalities only (absent on call rows). When Netic last texted this lead (ISO 8601
+            UTC): AI replies and follow-up nudges, including nudges sent on another conversation
+            for this lead. Sends that failed or were reported undelivered are not counted. If the
+            same customer later comes in as a new lead, messages from then on count toward the
+            new lead's row, not this one. Null when Netic has sent nothing.
+          example: "2026-11-20T15:04:00.000Z"
+        lastTeamMessageAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Text modalities only. When your team last texted this lead from Hub (ISO 8601 UTC).
+            Null when your team has sent nothing.
+          example: null
+        lastCustomerMessageAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Text modalities only. When the customer last replied (ISO 8601 UTC). Null when the
+            customer has not replied.
+          example: "2026-11-20T15:10:00.000Z"
+        lastActivityAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            Text modalities only. The latest of lastNeticMessageAt, lastTeamMessageAt,
+            lastCustomerMessageAt, when your team took over the conversation, a change to the
+            follow-up sequence's state, postTransferUpdatedAt, and the moment a quiet lead became
+            `stopped` (48 hours after its last message). Use it with `activitySince` for
+            incremental pulls. It can move without a visible field change, so upsert by `id`. A
+            booking found by job matching alone moves it through postTransferUpdatedAt.
+          example: "2026-11-20T15:10:00.000Z"
+        textStatus:
+          type: string
+          enum: [texting, handed_off, stopped]
+          description: >-
+            Text modalities only. `texting`: Netic is still following up, or follow-up has ended
+            but the last message was under 48 hours ago, so the customer may still reply.
+            `handed_off`: the conversation went to your team (a Hub reply or takeover, Netic
+            escalating it to a person, or a transfer); it stays `handed_off` unless the lead
+            books or opts out. `stopped`: Netic is no longer following up; see stoppedReason. A
+            booking or opt-out stops a lead at once; otherwise it stops only once follow-up is
+            over and 48 hours have passed since the last message either way.
+          example: texting
+        stoppedReason:
+          type: string
+          nullable: true
+          enum: [booked, no_response, opted_out, other]
+          description: >-
+            Text modalities only; set when textStatus is `stopped`, null otherwise. `booked`: a
+            job was booked. `opted_out`: the customer opted out of texts. `no_response`: the
+            follow-up sequence ran out (or the lead aged out) without the customer engaging.
+            `other`: follow-up ended another way, for example the customer replied but did not
+            book, the lead was cancelled or moved to another campaign, follow-up never started,
+            or the number cannot receive texts.
+          example: null
 
     TechnicianTglServiceTitanRow:
       type: object
@@ -815,3 +1476,57 @@ components:
           type: string
           format: date-time
           description: Last-updated timestamp of the booked job (ISO 8601 UTC).
+
+    UtilizationRow:
+      type: object
+      description: >-
+        One business unit or group on one day. Group rows come first, then every
+        business unit once. Hours are rounded to one decimal place.
+      required:
+        - date
+        - type
+        - name
+        - businessUnitId
+        - groups
+        - percentBooked
+        - jobHours
+        - shiftHours
+        - nonJobHours
+        - availableHours
+        - jobs
+      properties:
+        date:
+          type: string
+          format: date
+        type:
+          type: string
+          enum: [group, business_unit]
+        name:
+          type: string
+        businessUnitId:
+          type: integer
+          nullable: true
+          description: ServiceTitan business unit id. Null on group rows.
+        groups:
+          type: array
+          items:
+            type: string
+          description: Names of the groups this business unit belongs to. Empty on group rows.
+        percentBooked:
+          type: integer
+          nullable: true
+          description: >-
+            Job hours as a percentage of available hours. Null when no shifts were
+            scheduled (the CSV shows "No shifts").
+        jobHours:
+          type: number
+        shiftHours:
+          type: number
+        nonJobHours:
+          type: number
+        availableHours:
+          type: number
+          description: Shift hours minus non-job hours, floored at zero.
+        jobs:
+          type: integer
+          description: Jobs starting that day.
