@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DateError } from "../src/dates.js";
-import { NeticApiError, NeticClient, NeticRequestError, assertAllowedPath, type ClientOptions } from "../src/client.js";
+import { MAX_PAGE_SIZE, NeticApiError, NeticClient, NeticRequestError, SMS_CONSENT_PATH, assertAllowedPath, pageCapFor, type ClientOptions } from "../src/client.js";
 
 interface Call {
   url: string;
@@ -189,5 +189,147 @@ describe("NeticClient", () => {
   it("rejects a body that is not the envelope", async () => {
     const { client } = makeClient(() => jsonResponse([{ id: 1 }]));
     await expect(client.getPage("/api/public/metrics/bookings/referrer", range)).rejects.toThrow(/envelope/);
+  });
+});
+
+const INTERACTIONS = "/api/public/metrics/interactions";
+const TEXT_MESSAGES = "/api/public/metrics/texts/messages";
+
+describe("sms-consent path allowance", () => {
+  it("allows exactly /api/public/sms-consent", () => {
+    expect(SMS_CONSENT_PATH).toBe("/api/public/sms-consent");
+    expect(() => assertAllowedPath("/api/public/sms-consent")).not.toThrow();
+  });
+
+  it.each([
+    "/api/public/sms-consent/x",
+    "/api/public/sms-consent/",
+    "/api/public/sms-consentx",
+    "/api/public/other",
+    "/api/public/metrics/web/leads",
+    "/api/public/sms-consent?x=1",
+  ])("refuses %s", (path) => {
+    expect(() => assertAllowedPath(path)).toThrow(NeticRequestError);
+  });
+
+  it("sends a GET to sms-consent and refuses a limit over 5000", async () => {
+    const { client, calls } = makeClient(() => jsonResponse({ data: [], pagination: { limit: 5, hasMore: false, nextCursor: null } }));
+    await client.get(SMS_CONSENT_PATH, { limit: 5 });
+    expect(new URL(calls[0]?.url ?? "").pathname).toBe("/api/public/sms-consent");
+    expect(calls[0]?.init.method).toBe("GET");
+    await expect(client.get(SMS_CONSENT_PATH, { limit: 5001 })).rejects.toThrow(/limit/);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("page caps on interactions", () => {
+  it("pageCapFor gives 100 with transcripts, 1000 with summary only, else 5000", () => {
+    expect(pageCapFor(INTERACTIONS, { include_transcript: "ai" })).toBe(100);
+    expect(pageCapFor(INTERACTIONS, { include_transcript: "all", include_summary: "true" })).toBe(100);
+    expect(pageCapFor(INTERACTIONS, { include_summary: "true" })).toBe(1000);
+    expect(pageCapFor(INTERACTIONS, { include_summary: true })).toBe(1000);
+    expect(pageCapFor(INTERACTIONS, { include_summary: "false" })).toBe(MAX_PAGE_SIZE);
+    expect(pageCapFor(INTERACTIONS, {})).toBe(5000);
+    expect(pageCapFor("/api/public/metrics/calls/outbound", { include_transcript: "ai" })).toBe(5000);
+  });
+
+  it("refuses pageSize 101 with transcripts and 1001 with summary only, naming the cap and the param", async () => {
+    const { client, calls } = makeClient(() => jsonResponse(envelope([])));
+    const base = { ...range, modality: "call" };
+    await expect(client.get(INTERACTIONS, { ...base, include_transcript: "ai", pageSize: 101 })).rejects.toThrow(/cap of 100 that include_transcript=ai sets/);
+    await expect(client.get(INTERACTIONS, { ...base, include_summary: "true", pageSize: 1001 })).rejects.toThrow(/cap of 1000 that include_summary=true sets/);
+    await expect(client.get(INTERACTIONS, { ...base, include_summary: true, include_transcript: "all", pageSize: 101 })).rejects.toThrow(NeticRequestError);
+    expect(calls).toHaveLength(0);
+    await client.get(INTERACTIONS, { ...base, include_transcript: "all", pageSize: 100 });
+    await client.get(INTERACTIONS, { ...base, include_summary: true, pageSize: 1000 });
+    expect(calls).toHaveLength(2);
+    expect(new URL(calls[1]?.url ?? "").searchParams.get("include_summary")).toBe("true");
+  });
+
+  it("refuses include_transcript other than ai or all, and include_summary other than true or false", async () => {
+    const { client, calls } = makeClient(() => jsonResponse(envelope([])));
+    const base = { ...range, modality: "call" };
+    await expect(client.get(INTERACTIONS, { ...base, include_transcript: "none" })).rejects.toThrow(/include_transcript must be ai or all/);
+    await expect(client.get(INTERACTIONS, { ...base, include_summary: "yes" })).rejects.toThrow(/include_summary must be true or false/);
+    expect(calls).toHaveLength(0);
+    await client.get(INTERACTIONS, { ...base, include_summary: false });
+    expect(new URL(calls[0]?.url ?? "").searchParams.get("include_summary")).toBe("false");
+  });
+});
+
+describe("activitySince", () => {
+  const texts = { modality: "inbound_text", createdOnOrAfter: "2026-10-17", createdBefore: "2026-11-30" };
+
+  it("is sent with a text modality, an offset, and a window of 45 days", async () => {
+    const { client, calls } = makeClient(() => jsonResponse(envelope([])));
+    await client.get(INTERACTIONS, { ...texts, activitySince: "2026-11-20T15:00:00Z" });
+    await client.get(INTERACTIONS, { ...texts, modality: "recapture_text", activitySince: "2026-11-20T09:00:00-06:00" });
+    expect(calls).toHaveLength(2);
+    expect(new URL(calls[0]?.url ?? "").searchParams.get("activitySince")).toBe("2026-11-20T15:00:00Z");
+  });
+
+  it.each([
+    [{ ...texts, modality: "call", activitySince: "2026-11-20T15:00:00Z" }, /only with modality inbound_text or recapture_text/],
+    [{ ...texts, activitySince: "2026-11-20T15:00:00" }, /offset or Z/],
+    [{ ...texts, activitySince: "2026-11-20" }, /offset or Z/],
+    [{ ...texts, createdOnOrAfter: "2026-10-16", activitySince: "2026-11-20T15:00:00Z" }, /at most 45 days.*is 46/],
+  ])("refuses %j before sending", async (params, pattern) => {
+    const { client, calls } = makeClient(() => jsonResponse(envelope([])));
+    await expect(client.get(INTERACTIONS, params)).rejects.toThrow(pattern);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses an over-45-day window as a DateError", async () => {
+    const { client } = makeClient(() => jsonResponse(envelope([])));
+    const err = await client.get(INTERACTIONS, { ...texts, createdOnOrAfter: "2026-10-01", activitySince: "2026-11-20T15:00:00Z" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DateError);
+  });
+
+  it("is refused outside interactions", async () => {
+    const { client, calls } = makeClient(() => jsonResponse(envelope([])));
+    await expect(client.get("/api/public/metrics/bookings/referrer", { ...range, activitySince: "2026-11-20T15:00:00Z" })).rejects.toThrow(/activitySince/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("gives a hint naming the 45-day window when the API answers 400", async () => {
+    const { client } = makeClient(() => jsonResponse({ error: "Date range too large", maxWindowDays: 45 }, 400));
+    const err = (await client.get(INTERACTIONS, { ...texts, activitySince: "2026-11-20T15:00:00Z" }).catch((e: unknown) => e)) as NeticApiError;
+    expect(err).toBeInstanceOf(NeticApiError);
+    expect(err.message).toMatch(/Date range too large/);
+    expect(err.message).toMatch(/at most 45 days/);
+  });
+});
+
+describe("texts/messages", () => {
+  const window = { sentAtOrAfter: "2026-11-01T00:00:00-05:00", sentBefore: "2026-11-02T00:00:00-06:00" };
+
+  it("forces format=json and passes the timestamps through", async () => {
+    const { client, calls } = makeClient(() => jsonResponse(envelope([])));
+    await client.getPage(TEXT_MESSAGES, { ...window, format: "csv", pageSize: 5000 });
+    const url = new URL(calls[0]?.url ?? "");
+    expect(url.searchParams.get("format")).toBe("json");
+    expect(url.searchParams.get("sentAtOrAfter")).toBe(window.sentAtOrAfter);
+    expect(url.searchParams.get("sentBefore")).toBe(window.sentBefore);
+  });
+
+  it.each([
+    [{ sentAtOrAfter: "2026-11-01", sentBefore: "2026-11-02T00:00:00Z" }, /sentAtOrAfter "2026-11-01" must be an ISO 8601 timestamp/],
+    [{ sentAtOrAfter: "2026-11-01T00:00:00Z", sentBefore: "2026-11-02T00:00:00" }, /sentBefore .* must be an ISO 8601 timestamp/],
+    [{ sentAtOrAfter: "2026-11-02T00:00:00Z", sentBefore: "2026-11-01T00:00:00Z" }, /must be later than sentAtOrAfter/],
+    [{ sentAtOrAfter: "2026-11-01T06:00:00Z", sentBefore: "2026-11-01T00:00:00-06:00" }, /must be later than sentAtOrAfter/],
+    [{ sentBefore: "2026-11-02T00:00:00Z" }, /sentAtOrAfter \(start\) is required/],
+  ])("refuses %j before sending", async (params, pattern) => {
+    const { client, calls } = makeClient(() => jsonResponse(envelope([])));
+    const err = await client.get(TEXT_MESSAGES, params).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DateError);
+    expect((err as Error).message).toMatch(pattern);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("gives a timestamp hint on a 400", async () => {
+    const { client } = makeClient(() => jsonResponse({ error: "Invalid datetime" }, 400));
+    const err = (await client.get(TEXT_MESSAGES, window).catch((e: unknown) => e)) as NeticApiError;
+    expect(err.message).toMatch(/ISO 8601 timestamps with an offset or Z/);
+    expect(err.message).toMatch(/half-open/);
   });
 });

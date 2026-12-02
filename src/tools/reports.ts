@@ -127,7 +127,7 @@ async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extr
   });
 }
 
-const DESCRIPTIONS: Record<Exclude<Report, "interactions" | "scheduler_sessions" | "outbound_calls" | "utilization">, { name: string; title: string; description: string }> = {
+const DESCRIPTIONS: Record<Exclude<Report, "interactions" | "scheduler_sessions" | "outbound_calls" | "utilization" | "text_messages">, { name: string; title: string; description: string }> = {
   scheduler_bookings: {
     name: "netic_get_scheduler_bookings",
     title: "Get Netic online scheduler bookings",

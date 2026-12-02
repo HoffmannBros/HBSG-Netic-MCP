@@ -12,6 +12,32 @@ export function isIsoDate(value: string): boolean {
   return d.toISOString().slice(0, 10) === value;
 }
 
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,9})?)?(Z|[+-]([01]\d|2[0-3]):?[0-5]\d)$/;
+
+/**
+ * True for an ISO 8601 instant with an explicit offset or Z, e.g.
+ * 2026-11-01T00:00:00-05:00. A bare date or a local time without an offset
+ * is false: the API rejects them (live 2026-12-02).
+ */
+export function isIsoInstant(value: string): boolean {
+  const m = ISO_INSTANT.exec(value);
+  return !!m && isIsoDate(m[1] ?? "") && Number.isFinite(Date.parse(value));
+}
+
+/**
+ * Problem with a half-open [start, end) timestamp window, or undefined.
+ * `names` are the API's parameter names, for the messages.
+ */
+export function instantWindowViolation(start: string | undefined, end: string | undefined, names: RangeNames): string | undefined {
+  const example = "e.g. 2026-11-01T00:00:00-05:00";
+  if (start === undefined || start === "") return `${names.start} (start) is required: an ISO 8601 timestamp with an offset or Z, ${example}.`;
+  if (end === undefined || end === "") return `${names.end} (end) is required: an ISO 8601 timestamp with an offset or Z, ${example}. It is exclusive.`;
+  if (!isIsoInstant(start)) return `${names.start} "${start}" must be an ISO 8601 timestamp with an offset or Z, ${example}; a bare date or a time without an offset is rejected.`;
+  if (!isIsoInstant(end)) return `${names.end} "${end}" must be an ISO 8601 timestamp with an offset or Z, ${example}; a bare date or a time without an offset is rejected.`;
+  if (!(Date.parse(end) > Date.parse(start))) return `${names.end} ${end} must be later than ${names.start} ${start}. The window is half-open: [${names.start}, ${names.end}).`;
+  return undefined;
+}
+
 function toUtc(value: string): number {
   return Date.parse(`${value}T00:00:00Z`);
 }

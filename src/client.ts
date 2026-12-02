@@ -1,6 +1,20 @@
 import { setTimeout as sleepFor } from "node:timers/promises";
-import { DateError, inclusiveDays, isIsoDate, latestDateAnywhere, rangeViolation } from "./dates.js";
-import { CREATED_DATE_PARAMS, MODALITIES, PATH_PREFIX, REPORT_INFO, UTILIZATION_PATH, type ReportInfo } from "./endpoints.js";
+import { DateError, inclusiveDays, instantWindowViolation, isIsoDate, isIsoInstant, latestDateAnywhere, rangeViolation } from "./dates.js";
+import {
+  ACTIVITY_SINCE_MAX_DAYS,
+  CREATED_DATE_PARAMS,
+  INTERACTIONS_PATH,
+  MODALITIES,
+  PATH_PREFIX,
+  REPORT_INFO,
+  SMS_CONSENT_PATH,
+  TEXT_MESSAGES_PATH,
+  TEXT_MODALITIES,
+  UTILIZATION_PATH,
+  type ReportInfo,
+} from "./endpoints.js";
+
+export { SMS_CONSENT_PATH };
 
 export type QueryParams = Record<string, string | number | boolean | undefined>;
 export type Row = Record<string, unknown>;
@@ -24,9 +38,36 @@ export interface Envelope<T = Row> {
 }
 
 export const MAX_PAGE_SIZE = 5000;
+/** Interactions with include_transcript=ai|all (live 2026-12-02: 101 is a 400 naming maxPageSize 100). */
+export const TRANSCRIPT_PAGE_CAP = 100;
+/** Interactions with include_summary=true and no transcript (spec v1.4.0). */
+export const SUMMARY_PAGE_CAP = 1000;
+
+const INCLUDE_TRANSCRIPT_VALUES = ["ai", "all"] as const;
+
+function paramText(value: string | number | boolean | undefined): string | undefined {
+  return value === undefined ? undefined : String(value);
+}
+
+/** What sets the page cap for this request, or undefined when it is MAX_PAGE_SIZE. */
+function pageCapReason(path: string, params: QueryParams): { cap: number; param: string } | undefined {
+  if (path !== INTERACTIONS_PATH) return undefined;
+  const transcript = paramText(params.include_transcript);
+  if (transcript === "ai" || transcript === "all") return { cap: TRANSCRIPT_PAGE_CAP, param: `include_transcript=${transcript}` };
+  if (paramText(params.include_summary) === "true") return { cap: SUMMARY_PAGE_CAP, param: "include_summary=true" };
+  return undefined;
+}
+
+/**
+ * Largest pageSize the API accepts for this request: 100 on interactions with
+ * include_transcript ai or all, 1000 with include_summary=true alone, else
+ * MAX_PAGE_SIZE. Walkers clamp to it, so callers may ask for more.
+ */
+export function pageCapFor(path: string, params: QueryParams): number {
+  return pageCapReason(path, params)?.cap ?? MAX_PAGE_SIZE;
+}
 
 const INFO_BY_PATH = new Map<string, ReportInfo>(Object.values(REPORT_INFO).map((r) => [r.path, r]));
-const INTERACTIONS_PATH = REPORT_INFO.interactions.path;
 const OUTBOUND_PATH = REPORT_INFO.outbound_calls.path;
 const SCHEDULER_BOOKINGS_PATH = REPORT_INFO.scheduler_bookings.path;
 
@@ -63,12 +104,13 @@ export class NeticConfigError extends Error {
 /**
  * The same tenant token authorizes `/api/public/metrics/web/leads`, which
  * submits real leads. Everything under `web` is refused, as is anything
- * outside the metrics prefix or anything that could be normalized into a
- * different path by the URL parser.
+ * outside the metrics prefix (except exactly SMS_CONSENT_PATH) or anything
+ * that could be normalized into a different path by the URL parser.
  */
 export function assertAllowedPath(path: string): void {
+  if (path === SMS_CONSENT_PATH) return;
   if (!path.startsWith(PATH_PREFIX)) {
-    throw new NeticRequestError(`Path must start with ${PATH_PREFIX}; got "${path}".`);
+    throw new NeticRequestError(`Path must start with ${PATH_PREFIX} (or be exactly ${SMS_CONSENT_PATH}); got "${path}".`);
   }
   if (/[?#%\\]/.test(path) || path.includes("//") || /(^|\/)\.\.?(\/|$)/.test(path)) {
     throw new NeticRequestError(`Path "${path}" contains characters that are not allowed. Pass query parameters separately.`);
@@ -80,13 +122,25 @@ export function assertAllowedPath(path: string): void {
   }
 }
 
-function hintFor(status: number, tenant: string, path: string): string {
+function hintFor(status: number, tenant: string, path: string, params: QueryParams = {}): string {
   switch (status) {
     case 401:
       return `The token for tenant "${tenant}" was rejected. Check it in Claude Desktop under Settings, Extensions, Netic, or in .env as NETIC_TENANT_${tenant.toUpperCase().replace(/-/g, "_")}_TOKEN.`;
     case 400:
       if (path === UTILIZATION_PATH) {
         return "Check startDate and endDate (YYYY-MM-DD, both inclusive, at most 31 days), snapshotDate (not in the future), snapshotTime (HH:mm, needs snapshotDate), page, and pageSize (1 to 5000).";
+      }
+      if (path === TEXT_MESSAGES_PATH) {
+        return "Check sentAtOrAfter and sentBefore: ISO 8601 timestamps with an offset or Z (e.g. 2026-11-01T00:00:00-05:00), a half-open window [sentAtOrAfter, sentBefore) with sentBefore later; a bare date is rejected. Also page and pageSize (1 to 5000).";
+      }
+      if (path === SMS_CONSENT_PATH) {
+        return "Check updatedSince (ISO 8601 timestamp), phoneNumber (E.164, e.g. +15555550100), serviceTitanCustomerId (an integer), cursor (from the previous page's pagination.nextCursor), and limit (1 to 5000).";
+      }
+      if (path === INTERACTIONS_PATH && params.activitySince !== undefined) {
+        return `activitySince works only with modality inbound_text or recapture_text, must be an ISO 8601 timestamp with an offset or Z, and needs a creation window (createdOnOrAfter to createdBefore, inclusive) of at most ${ACTIVITY_SINCE_MAX_DAYS} days. Narrow the window or drop activitySince.`;
+      }
+      if (path === INTERACTIONS_PATH) {
+        return `Check the dates (YYYY-MM-DD, both inclusive), modality, page, and pageSize (1 to 5000; at most ${TRANSCRIPT_PAGE_CAP} with include_transcript=ai or all, ${SUMMARY_PAGE_CAP} with include_summary=true).`;
       }
       return "Check the dates (YYYY-MM-DD, both inclusive), modality, page, and pageSize (1 to 5000).";
     case 404:
@@ -183,16 +237,20 @@ export class NeticClient {
 
   /**
    * Reject a request the API is certain to refuse, before it is sent. Also
-   * forces `format=json` on outbound calls, which default to CSV.
+   * forces `format=json` on outbound calls and texts/messages, which default
+   * to CSV, and stringifies a boolean include_summary.
    */
   preflight(path: string, params: QueryParams): QueryParams {
     assertAllowedPath(path);
     const out: QueryParams = { ...params };
     const info = INFO_BY_PATH.get(path);
     const names = info?.dateParams ?? CREATED_DATE_PARAMS;
-    const start = out[names.start] === undefined ? undefined : String(out[names.start]);
-    const end = out[names.end] === undefined ? undefined : String(out[names.end]);
-    if (info || start !== undefined || end !== undefined) {
+    const start = paramText(out[names.start]);
+    const end = paramText(out[names.end]);
+    if (info?.dateKind === "timestamp") {
+      const violation = instantWindowViolation(start, end, names);
+      if (violation) throw new DateError(violation);
+    } else if (info || start !== undefined || end !== undefined) {
       const violation = rangeViolation(start, end, names);
       if (violation) throw new DateError(violation);
       if (info?.maxRangeDays && start !== undefined && end !== undefined && inclusiveDays(start, end) > info.maxRangeDays) {
@@ -202,19 +260,27 @@ export class NeticClient {
       }
     }
     if (path === UTILIZATION_PATH) checkSnapshot(out);
+    if (path === INTERACTIONS_PATH) checkInteractionParams(out);
+    else if (out.activitySince !== undefined) {
+      throw new NeticRequestError("activitySince applies only to interactions with modality inbound_text or recapture_text.");
+    }
     const page = intParam(out.page);
     if (page !== undefined && !(page >= 1)) throw new NeticRequestError(`page must be an integer of 1 or more; got ${String(out.page)}.`);
     const pageSize = intParam(out.pageSize);
     if (pageSize !== undefined && !(pageSize >= 1 && pageSize <= MAX_PAGE_SIZE)) {
       throw new NeticRequestError(`pageSize must be an integer from 1 to ${MAX_PAGE_SIZE}; got ${String(out.pageSize)}.`);
     }
-    if (path === INTERACTIONS_PATH) {
-      const modality = out.modality === undefined ? undefined : String(out.modality);
-      if (!modality || !(MODALITIES as readonly string[]).includes(modality)) {
-        throw new NeticRequestError(`modality is required on interactions and must be one of ${MODALITIES.join(", ")}.`);
+    const capped = pageCapReason(path, out);
+    if (capped && pageSize !== undefined && pageSize > capped.cap) {
+      throw new NeticRequestError(`pageSize ${pageSize} is over the cap of ${capped.cap} that ${capped.param} sets; use pageSize ${capped.cap} or less.`);
+    }
+    if (path === SMS_CONSENT_PATH) {
+      const limit = intParam(out.limit);
+      if (limit !== undefined && !(limit >= 1 && limit <= MAX_PAGE_SIZE)) {
+        throw new NeticRequestError(`limit must be an integer from 1 to ${MAX_PAGE_SIZE}; got ${String(out.limit)}.`);
       }
     }
-    if (path === OUTBOUND_PATH) out.format = "json";
+    if (path === OUTBOUND_PATH || path === TEXT_MESSAGES_PATH) out.format = "json";
     return out;
   }
 
@@ -257,7 +323,7 @@ export class NeticClient {
       const body = await parseErrorBody(res);
       const retryAfterRaw = res.headers.get("retry-after");
       const retryAfter = retryAfterRaw && /^\d+$/.test(retryAfterRaw) ? Number(retryAfterRaw) : undefined;
-      const error = new NeticApiError(res.status, body.error, this.tenant, path, hintFor(res.status, this.tenant, path), body.details, body.hint);
+      const error = new NeticApiError(res.status, body.error, this.tenant, path, hintFor(res.status, this.tenant, path, finalParams), body.details, body.hint);
       if (res.status === 429 && attempt === 1 && retryAfter !== undefined && retryAfter <= 60) {
         await this.sleep(retryAfter * 1000);
         continue;
@@ -284,6 +350,42 @@ export class NeticClient {
       throw new NeticApiError(200, "Response is not the {data, pagination} envelope the spec promises.", this.tenant, path, "");
     }
     return body;
+  }
+}
+
+/**
+ * Interactions: modality, include_transcript, include_summary (a boolean is
+ * stringified in place), and activitySince (spec v1.4.0, live 2026-12-02).
+ * Dates were already checked as an inclusive range.
+ */
+function checkInteractionParams(params: QueryParams): void {
+  const modality = paramText(params.modality);
+  if (!modality || !(MODALITIES as readonly string[]).includes(modality)) {
+    throw new NeticRequestError(`modality is required on interactions and must be one of ${MODALITIES.join(", ")}.`);
+  }
+  const transcript = paramText(params.include_transcript);
+  if (transcript !== undefined && !(INCLUDE_TRANSCRIPT_VALUES as readonly string[]).includes(transcript)) {
+    throw new NeticRequestError(`include_transcript must be ai or all (omit it for no transcript); got "${transcript}".`);
+  }
+  if (typeof params.include_summary === "boolean") params.include_summary = String(params.include_summary);
+  const summary = paramText(params.include_summary);
+  if (summary !== undefined && summary !== "true" && summary !== "false") {
+    throw new NeticRequestError(`include_summary must be true or false; got "${summary}".`);
+  }
+  const since = paramText(params.activitySince);
+  if (since === undefined) return;
+  if (!(TEXT_MODALITIES as readonly string[]).includes(modality)) {
+    throw new NeticRequestError(`activitySince works only with modality ${TEXT_MODALITIES.join(" or ")}; got ${modality}.`);
+  }
+  if (!isIsoInstant(since)) {
+    throw new DateError(`activitySince "${since}" must be an ISO 8601 timestamp with an offset or Z, e.g. 2026-11-20T15:00:00Z.`);
+  }
+  const start = paramText(params.createdOnOrAfter);
+  const end = paramText(params.createdBefore);
+  if (start !== undefined && end !== undefined && inclusiveDays(start, end) > ACTIVITY_SINCE_MAX_DAYS) {
+    throw new DateError(
+      `With activitySince the creation window may span at most ${ACTIVITY_SINCE_MAX_DAYS} days (inclusive); ${start} to ${end} is ${inclusiveDays(start, end)}. Move createdOnOrAfter later.`,
+    );
   }
 }
 
