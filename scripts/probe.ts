@@ -1,10 +1,8 @@
 /**
  * Check docs/vendor/netic-openapi.yaml against the live API for every tenant
  * in .env. GET only, and never web/leads: typed calls go through NeticClient,
- * the few deliberately invalid calls go through rawGet, which accepts only
- * the report paths, and the two v1.4.0 endpoints the client cannot read yet
- * (texts/messages as JSON, and sms-consent outside the metrics prefix) go
- * through extraGet, which accepts exactly those two paths.
+ * and the few deliberately invalid or format-default calls go through
+ * rawGet, which accepts only the report paths.
  *
  * Raw responses (customer PII) go to probe-output/<date>/<tenant>/, which is
  * gitignored. The console and summary.json carry only key names, types,
@@ -15,10 +13,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { NeticClient, assertAllowedPath, type Envelope, type QueryParams, type Row } from "../src/client.js";
+import { NeticClient, SMS_CONSENT_PATH, assertAllowedPath, type Envelope, type QueryParams, type Row } from "../src/client.js";
 import { loadConfig, type TenantConfig } from "../src/config.js";
 import { addDays } from "../src/dates.js";
-import { REPORT_INFO, type Report } from "../src/endpoints.js";
+import { REPORT_INFO, TEXT_MESSAGES_PATH, type Report } from "../src/endpoints.js";
 import { describeError } from "../src/format.js";
 import { localDate, neticEnv, root } from "./env.js";
 import * as SPEC from "./spec-keys.js";
@@ -37,9 +35,6 @@ const end = localDate(-1);
 const start7 = addDays(end, -6);
 const outRoot = path.join(root, "probe-output", runDay);
 const REPORT_PATHS = new Set(Object.values(REPORT_INFO).map((r) => r.path));
-const TEXT_MESSAGES_PATH = "/api/public/metrics/texts/messages";
-const SMS_CONSENT_PATH = "/api/public/sms-consent";
-const EXTRA_PATHS = new Set([TEXT_MESSAGES_PATH, SMS_CONSENT_PATH]);
 
 interface Timed<T> {
   ok: boolean;
@@ -68,27 +63,13 @@ interface RawResponse {
 
 /**
  * GET a report path without the client's preflight, for the checks that must
- * send invalid parameters. Only the report paths are accepted.
+ * send invalid parameters or see a default format. Only the report paths are
+ * accepted (never sms-consent or web/leads).
  */
 async function rawGet(tenant: TenantConfig | undefined, reportPath: string, params: QueryParams): Promise<RawResponse> {
   assertAllowedPath(reportPath);
   if (!REPORT_PATHS.has(reportPath)) throw new Error(`rawGet refuses ${reportPath}: not a report path.`);
-  return send(tenant, reportPath, params);
-}
-
-/**
- * GET one of the two v1.4.0 endpoints the client does not read yet:
- * texts/messages (the client does not force `format=json` there) and
- * sms-consent (outside the metrics prefix the client allows). Exactly these
- * two paths; never web/leads.
- */
-async function extraGet(tenant: TenantConfig, extraPath: string, params: QueryParams): Promise<RawResponse> {
-  if (!EXTRA_PATHS.has(extraPath) || /\/web(\/|$)/i.test(extraPath)) throw new Error(`extraGet refuses ${extraPath}.`);
-  return send(tenant, extraPath, params);
-}
-
-async function send(tenant: TenantConfig | undefined, apiPath: string, params: QueryParams): Promise<RawResponse> {
-  const url = new URL(apiPath, `${config.baseUrl}/`);
+  const url = new URL(reportPath, `${config.baseUrl}/`);
   for (const [k, v] of Object.entries(params)) if (v !== undefined) url.searchParams.set(k, String(v));
   const headers: Record<string, string> = { Accept: "application/json" };
   if (tenant) headers.Authorization = `Bearer ${tenant.token}`;
@@ -149,7 +130,7 @@ const SPEC_KEYS: Record<Report, (row: Row | undefined, params: QueryParams) => s
   referrer_bookings: () => SPEC.REFERRER_KEYS,
   outbound_calls: () => SPEC.OUTBOUND_KEYS,
   utilization: () => SPEC.UTILIZATION_KEYS,
-  text_messages: () => [], // Not probed here yet; W1-B adds TEXT_MESSAGE_KEYS.
+  text_messages: () => SPEC.TEXT_MESSAGE_KEYS,
 };
 
 /** MM/dd/yyyy HH:mm -> YYYY-MM-DD, or undefined. */
@@ -426,58 +407,56 @@ async function probeV140(
           transcriptSpeakers: speakerLabels(textRows, "transcript"),
         };
 
-  // 10c: texts/messages over one UTC day: JSON keys versus the spec, the CSV default, and a bare-date 400.
+  // 10c: texts/messages over one UTC day: JSON keys versus the spec (the client forces format=json),
+  // the CSV default and a bare-date 400 (rawGet, which sends the params as given).
   const day = { sentAtOrAfter: `${end}T00:00:00Z`, sentBefore: `${addDays(end, 1)}T00:00:00Z` };
-  const msgs = await extraGet(t, TEXT_MESSAGES_PATH, { ...day, format: "json", pageSize: 5000 });
-  const msgBody = msgs.body && typeof msgs.body === "object" ? (msgs.body as Envelope) : undefined;
-  const msgRows = Array.isArray(msgBody?.data) ? msgBody.data : [];
-  if (msgs.status === 200) save("10c-text-messages", msgs.body);
-  out.textMessages =
-    msgs.status !== 200
-      ? errorShape(msgs)
-      : {
-          status: msgs.status,
-          ms: msgs.ms,
-          window: `${day.sentAtOrAfter} to ${day.sentBefore}`,
-          envelopeKeys: msgBody ? Object.keys(msgBody) : [],
-          pagination: paginationShape(msgBody),
-          totalRecords: msgBody?.pagination?.totalRecords,
-          rows: msgRows.length,
-          note: msgRows.length === 0 ? "empty" : undefined,
-          rowShape: shape(msgRows[0]),
-          drift: drift(msgRows[0], SPEC.TEXT_MESSAGE_KEYS),
-          sender: valueCounts(msgRows, "sender"),
-          withAgentName: filled(msgRows, "agent_name"),
-          distinctInteractions: new Set(msgRows.map((r) => String(r.interaction_id))).size,
-        };
-  const msgCsv = await extraGet(t, TEXT_MESSAGES_PATH, { ...day, pageSize: 1 });
+  const msgs = await timed(() => client.getPage(TEXT_MESSAGES_PATH, { ...day, pageSize: 5000 }));
+  const msgRows = msgs.value?.data ?? [];
+  if (msgs.value) save("10c-text-messages", msgs.value);
+  out.textMessages = !msgs.ok
+    ? { ok: false, ms: msgs.ms, error: msgs.error }
+    : {
+        ok: true,
+        ms: msgs.ms,
+        window: `${day.sentAtOrAfter} to ${day.sentBefore}`,
+        envelopeKeys: msgs.value ? Object.keys(msgs.value) : [],
+        pagination: paginationShape(msgs.value),
+        totalRecords: msgs.value?.pagination.totalRecords,
+        rows: msgRows.length,
+        note: msgRows.length === 0 ? "empty" : undefined,
+        rowShape: shape(msgRows[0]),
+        drift: drift(msgRows[0], SPEC.TEXT_MESSAGE_KEYS),
+        sender: valueCounts(msgRows, "sender"),
+        withAgentName: filled(msgRows, "agent_name"),
+        distinctInteractions: new Set(msgRows.map((r) => String(r.interaction_id))).size,
+      };
+  const msgCsv = await rawGet(t, TEXT_MESSAGES_PATH, { ...day, pageSize: 1 });
   out.textMessagesDefault = { status: msgCsv.status, contentType: msgCsv.contentType, csvHeader: msgCsv.text.split(/\r?\n/)[0]?.slice(0, 300) };
-  out.textMessagesBareDate = errorShape(await extraGet(t, TEXT_MESSAGES_PATH, { sentAtOrAfter: end, sentBefore: addDays(end, 1), format: "json", pageSize: 1 }));
+  out.textMessagesBareDate = errorShape(await rawGet(t, TEXT_MESSAGES_PATH, { sentAtOrAfter: end, sentBefore: addDays(end, 1), format: "json", pageSize: 1 }));
 
   // 10d: sms-consent, five rows. Keys and enum values only; the cursor is opaque and stays out.
-  const consent = await extraGet(t, SMS_CONSENT_PATH, { limit: 5 });
-  const cBody = consent.body && typeof consent.body === "object" ? (consent.body as { data?: Row[]; pagination?: Row }) : undefined;
+  const consent = await timed(() => client.get<{ data?: Row[]; pagination?: Row }>(SMS_CONSENT_PATH, { limit: 5 }));
+  const cBody = consent.value && typeof consent.value === "object" ? consent.value : undefined;
   const cRows = Array.isArray(cBody?.data) ? cBody.data : [];
-  if (consent.status === 200) save("10d-sms-consent", consent.body);
+  if (cBody) save("10d-sms-consent", cBody);
   const event = cRows[0]?.lastConsentEvent;
-  out.smsConsent =
-    consent.status !== 200
-      ? errorShape(consent)
-      : {
-          status: consent.status,
-          ms: consent.ms,
-          envelopeKeys: cBody ? Object.keys(cBody) : [],
-          pagination: shape(cBody?.pagination),
-          paginationDrift: drift(cBody?.pagination, SPEC.CURSOR_PAGINATION_KEYS),
-          rows: cRows.length,
-          note: cRows.length === 0 ? "empty" : undefined,
-          rowShape: shape(cRows[0]),
-          drift: drift(cRows[0], SPEC.SMS_CONSENT_KEYS),
-          lastConsentEventDrift: drift(event && typeof event === "object" ? (event as Row) : undefined, SPEC.LAST_CONSENT_EVENT_KEYS),
-          globalSmsStatus: valueCounts(cRows, "globalSmsStatus"),
-          promotionalSmsStatus: valueCounts(cRows, "promotionalSmsStatus"),
-          fsmDoNotText: valueCounts(cRows, "fsmDoNotText"),
-        };
+  out.smsConsent = !consent.ok
+    ? { ok: false, ms: consent.ms, error: consent.error }
+    : {
+        ok: true,
+        ms: consent.ms,
+        envelopeKeys: cBody ? Object.keys(cBody) : [],
+        pagination: shape(cBody?.pagination),
+        paginationDrift: drift(cBody?.pagination, SPEC.CURSOR_PAGINATION_KEYS),
+        rows: cRows.length,
+        note: cRows.length === 0 ? "empty" : undefined,
+        rowShape: shape(cRows[0]),
+        drift: drift(cRows[0], SPEC.SMS_CONSENT_KEYS),
+        lastConsentEventDrift: drift(event && typeof event === "object" ? (event as Row) : undefined, SPEC.LAST_CONSENT_EVENT_KEYS),
+        globalSmsStatus: valueCounts(cRows, "globalSmsStatus"),
+        promotionalSmsStatus: valueCounts(cRows, "promotionalSmsStatus"),
+        fsmDoNotText: valueCounts(cRows, "fsmDoNotText"),
+      };
   return out;
 }
 
