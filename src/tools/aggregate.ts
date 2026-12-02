@@ -17,7 +17,7 @@ import {
   guarded,
   countReportArg,
   modalityArg,
-  reportParams,
+  reportRequest,
   snapshotDateArg,
   snapshotTimeArg,
   startArg,
@@ -37,6 +37,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
         'Answer "how many" questions without dumping rows: walks every page of a report for the date range and counts rows grouped by 1 to 3 columns, e.g. interactions by category and leadSource, or scheduler sessions by last_step. Blank values group as "(blank)". ' +
         "Column names are case-sensitive and vary by report and booking provider: any netic_get_* result lists them as availableColumns, and a group_by, where, or value name that no row has comes back in warnings (with the available columns), not as an error, so read warnings before stating a number. " +
         "aggregate=avg averages one numeric column (value) per group, for any report: strings that parse as numbers count, blanks and text are skipped and reported as skipped. Each group gives rows, n (values averaged), avg, min, and max, rounded to 3 decimals, largest group first. " +
+        'Text messages: report=text_messages has one row per SMS (sender customer, ai, or human_agent; agent_name for human_agent), e.g. messages by sender and agent: group_by ["sender","agent_name"]. ' +
         "Outbound CSR call QA: report=outbound_calls has qa_score (Netic's AI grade of the human CSR's call, 0 to 1), qa_is_lead, qa_is_booked, qa_is_flagged, qa_is_excused, e.g. aggregate=avg value=qa_score group_by [\"agent_name\"], or count group_by [\"agent_name\",\"qa_is_flagged\"]. " +
         "report=outbound_scorecard_items has one row per applicable scorecard item (section, item, score, agent_name, agent_id, call_placed_at, service_titan_call_id, job_id), so aggregate=avg value=score group_by [\"section\",\"item\"] shows which items CSRs miss most (lowest avg), and adding agent_name shows it per CSR. " +
         "For utilization, aggregate=sum totals jobs, jobHours, shiftHours, nonJobHours, and availableHours per group and recomputes percentBooked from the sums (job hours / available hours), never by averaging daily percentages; e.g. group_by [\"type\",\"name\"] gives each unit's and group's % booked over the range. Keep type in group_by or filter type in where: a group row already includes its member units, so adding both double counts. " +
@@ -97,6 +98,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
       let notes: string[];
       let followUp: FollowUpInfo | undefined;
       let source: ColumnSource;
+      let range: string | undefined;
       if (args.report === LEADS_REPORT) {
         const leads = await collectLeads(client, args);
         sink(leads.rows);
@@ -117,10 +119,11 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
         source = items.source;
       } else {
         const info = REPORT_INFO[args.report];
-        const params = reportParams(args.report, args);
-        const scan = new RowScan(args.report, { where: args.where, watch: [...args.group_by, args.value] });
         const before = client.requestCount;
-        const walked = await walkRange(client, args.report, params, args.start, args.end, {
+        const req = await reportRequest(client, args.report, args);
+        const scan = new RowScan(args.report, { where: args.where, watch: [...args.group_by, args.value] });
+        range = req.range;
+        const walked = await walkRange(client, args.report, req.params, req.walkStart, req.walkEnd, {
           pageSize: 5000,
           maxRows: args.max_rows,
           filter: scan.filter,
@@ -141,6 +144,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
           label,
           start: args.start,
           end: args.end,
+          range,
           returned: total,
           totalRecords: result.totalRecords,
           hasMore: result.hasMore,

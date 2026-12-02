@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Row } from "../src/client.js";
-import { RowScan, columnWarnings, columnsOf, stripTranscripts } from "../src/rows.js";
+import { RowScan, columnWarnings, columnsOf, inlineColumns, stripTranscripts } from "../src/rows.js";
 import { ANALYSIS } from "./scorecard-fixture.js";
 
 describe("RowScan", () => {
@@ -69,5 +69,30 @@ describe("columnWarnings", () => {
 
   it("says nothing when no row was scanned, since that proves nothing", () => {
     expect(columnWarnings(columnsOf([]), { fields: ["x"], where: { y: "1" }, groupBy: ["z"] })).toEqual([]);
+  });
+});
+
+describe("inlineColumns", () => {
+  const common = { date: "11/20/2026 09:00", phoneNumber: "+15555550100", category: "Booked", reason: "r", trade: "HVAC" };
+
+  it("shows the text status columns for inbound_text rows", () => {
+    const row: Row = { ...common, modality: "inbound_text", textStatus: "stopped", stoppedReason: "customer_stopped", lastActivityAt: "2026-11-20T15:00:00Z", lastNeticMessageAt: "2026-11-20T14:00:00Z" };
+    const { columns } = inlineColumns([row], "interactions", undefined);
+    expect(columns).toEqual(expect.arrayContaining(["textStatus", "stoppedReason", "lastActivityAt"]));
+    expect(columns).not.toContain("lastNeticMessageAt");
+  });
+
+  it("leaves them out for call rows, which do not carry them", () => {
+    const row: Row = { ...common, modality: "call", callDurationTotal: "1:00" };
+    const { columns } = inlineColumns([row], "interactions", undefined);
+    expect(columns).not.toContain("textStatus");
+    expect(columns).not.toContain("stoppedReason");
+    expect(columns).not.toContain("lastActivityAt");
+    expect(columns).toContain("callDurationTotal");
+  });
+
+  it("leaves interaction rows alone in stripTranscripts, since the API omits transcripts unless asked", () => {
+    const row: Row = { ...common, transcript: "Agent: hi\nUser: hello" };
+    expect(stripTranscripts([row], "interactions", false)[0]).toHaveProperty("transcript");
   });
 });

@@ -12,6 +12,7 @@ const bundle = process.env.NETIC_TEST_BUNDLE ?? path.join(root, "server", "index
 const EXPECTED_TOOLS = [
   "netic_list_tenants",
   "netic_get_interactions",
+  "netic_get_text_messages",
   "netic_get_scheduler_sessions",
   "netic_get_scheduler_bookings",
   "netic_get_scheduler_leads",
@@ -59,7 +60,7 @@ describe("built server over stdio", () => {
     await bare?.close();
   });
 
-  it("exposes exactly the fourteen Netic tools, all read-only", async () => {
+  it("exposes exactly the fifteen Netic tools, all read-only", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([...EXPECTED_TOOLS].sort());
     for (const tool of tools) {

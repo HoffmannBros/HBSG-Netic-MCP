@@ -1,14 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { RowSpool, sanitizeFilename } from "../csv.js";
-import { NeticRequestError, type Row } from "../client.js";
+import { NeticRequestError, type NeticClient, type Row } from "../client.js";
 import type { AppContext } from "../context.js";
 import { REPORT_INFO, TRANSCRIPT_COLUMNS } from "../endpoints.js";
 import { footer, formatBytes, markdownTable, textResult } from "../format.js";
 import { rangeNotes, walkRange } from "../paging.js";
 import { RowScan, columnWarnings, dropColumns, project, type ColumnSource } from "../rows.js";
 import { utilizationNotes } from "../utilization.js";
-import { TRANSCRIPT_FIELDS, joinNotes } from "../transcripts.js";
+import { TRANSCRIPT_FIELDS, TranscriptSourceError, apiTranscript, attachTranscripts, joinNotes, type JoinStats } from "../transcripts.js";
 import { csvPathArg, withTranscripts } from "./transcripts.js";
 import { LEADS_LABEL, LEADS_REPORT, checkContactsArg, collectLeads, repeatWindowArg, type FollowUpInfo } from "./leads.js";
 import { SCORECARD_LABEL, SCORECARD_REPORT, walkScorecardItems } from "./scorecard.js";
@@ -22,7 +22,7 @@ import {
   modalityArg,
   countReportArg,
   outputDirArg,
-  reportParams,
+  reportRequest,
   resolveOutputDir,
   snapshotDateArg,
   snapshotTimeArg,
@@ -38,7 +38,7 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
     {
       title: "Export a Netic report to a file",
       description:
-        "Pull every page of a report for the date range into a CSV or JSON file in the export folder, and return the path, row count, columns, and a short preview. Use this for full or large pulls instead of netic_get_*. CSV is UTF-8 with a BOM for Excel. Existing files are never overwritten. Dates are YYYY-MM-DD, both inclusive, tenant local time. Utilization ranges over 31 days are split into several requests automatically. Outbound calls carry the derived qa_* scorecard columns; report=outbound_scorecard_items writes one row per applicable scorecard item. The result lists notes and warnings (e.g. a fields or where name no row has); read warnings before trusting the file.",
+        "Pull every page of a report for the date range into a CSV or JSON file in the export folder, and return the path, row count, columns, and a short preview. Use this for full or large pulls instead of netic_get_*. CSV is UTF-8 with a BOM for Excel. Existing files are never overwritten. Dates are YYYY-MM-DD, both inclusive, tenant local time. Utilization ranges over 31 days are split into several requests automatically. report=text_messages writes one row per SMS (sent_at, sender, agent_name, customer_phone, assistant_phone, interaction_id). Interactions take include_transcripts (the API's AI transcript and, on calls, postTransferTranscript) and include_summary. Outbound calls carry the derived qa_* scorecard columns; report=outbound_scorecard_items writes one row per applicable scorecard item. The result lists notes and warnings (e.g. a fields or where name no row has); read warnings before trusting the file.",
       inputSchema: {
         tenant: tenantArg(ctx),
         report: countReportArg,
@@ -58,9 +58,13 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
           .boolean()
           .default(false)
           .describe(
-            "Interactions with modality=call only: add the inbound AI call transcript and transcriptChars, agentTurns, userTurns, firstUserLine, joined from the dashboard's Calls Drill Down CSV (the API has no transcripts yet). Default false.",
+            "Interactions only, any modality: fetch with include_transcript=all and write transcript (the AI conversation), postTransferTranscript (calls: the team's leg after a live transfer), transcriptChars, agentTurns, userTurns, and firstUserLine. Netic pages transcripts 100 rows at a time, so a month takes a while. Calls with no API transcript in the whole range fall back to the dashboard's Calls Drill Down CSV. Default false.",
           ),
-        csv_path: csvPathArg.describe("With include_transcripts: " + (csvPathArg.description ?? "")),
+        include_summary: z
+          .boolean()
+          .default(false)
+          .describe("Interactions only: add callSummary, callSummaryIncludesHumanLeg, and callSummaryUpdatedAt (summaries exist only from about 2026-11-18). Default false."),
+        csv_path: csvPathArg.describe("With include_transcripts and modality=call, a fallback used only when no call in the range has an API transcript: " + (csvPathArg.description ?? "")),
         max_rows: z.number().int().min(1).max(2_000_000).default(1_000_000).describe("Safety cap on rows written. Default 1000000."),
         filename: filenameArg,
         output_dir: outputDirArg,
@@ -74,8 +78,14 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
       const spool = await RowSpool.create({ dir, initialColumns: args.fields ?? [] });
       const dropTranscripts = args.report === "outbound_calls" && !args.include_transcript;
       const joinTranscripts = args.include_transcripts === true;
-      if (joinTranscripts && !(args.report === "interactions" && args.modality === "call")) {
-        throw new NeticRequestError("include_transcripts works only with report=interactions and modality=call.");
+      if (joinTranscripts && args.report !== "interactions") {
+        throw new NeticRequestError("include_transcripts works only with report=interactions and modality=call, inbound_text, or recapture_text.");
+      }
+      if (args.include_summary && args.report !== "interactions") {
+        throw new NeticRequestError("include_summary works only with report=interactions.");
+      }
+      if (args.csv_path && !(joinTranscripts && args.modality === "call")) {
+        throw new NeticRequestError("csv_path applies only with include_transcripts=true, report=interactions, and modality=call.");
       }
       const preview: Array<Record<string, unknown>> = [];
       const write = async (rows: Row[]) => {
@@ -92,6 +102,7 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
       let notes: string[];
       let followUp: FollowUpInfo | undefined;
       let source: ColumnSource;
+      let range: string | undefined;
       try {
         if (args.report === LEADS_REPORT) {
           const leads = await collectLeads(client, args);
@@ -112,10 +123,15 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
           source = items.source;
         } else {
           const info = REPORT_INFO[args.report];
-          const params = reportParams(args.report, args);
-          const scan = new RowScan(args.report, { where: args.where, watch: args.fields });
           const before = client.requestCount;
-          const walked = await walkRange(client, args.report, params, args.start, args.end, {
+          const req = await reportRequest(client, args.report, {
+            ...args,
+            transcript: joinTranscripts ? "all" : undefined,
+            summary: args.include_summary,
+          });
+          range = req.range;
+          const scan = new RowScan(args.report, { where: args.where, watch: args.fields });
+          const walked = await walkRange(client, args.report, req.params, req.walkStart, req.walkEnd, {
             pageSize: 5000,
             maxRows: args.max_rows,
             filter: scan.filter,
@@ -123,9 +139,9 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
           });
           let joinedNotes: string[] = [];
           if (joinTranscripts) {
-            const joined = await withTranscripts(ctx, client, walked.rows, args.csv_path);
+            const joined = await joinExportTranscripts(ctx, client, walked.rows, args.modality, args.csv_path);
             await write(joined.rows.map((r) => ({ ...r, ...Object.fromEntries(TRANSCRIPT_FIELDS.map((f) => [f, r[f] ?? ""])) })));
-            joinedNotes = joinNotes(joined.stats);
+            joinedNotes = [...joinNotes(joined.stats), ...joined.notes];
           }
           result = walked;
           label = info.label;
@@ -153,6 +169,7 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
           label,
           start: args.start,
           end: args.end,
+          range,
           returned: out.rows,
           totalRecords: result.totalRecords,
           hasMore: result.hasMore,
@@ -183,4 +200,27 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
       });
     }),
   );
+}
+
+/**
+ * Transcripts for exported interactions, fetched with include_transcript=all.
+ * Rows with an API transcript are used as is. Only calls fall back to the
+ * Calls Drill Down CSV (withTranscripts), and only when no row in the range
+ * has one; a CSV that cannot be found then leaves the file without
+ * transcripts and says why, unless csv_path named it.
+ */
+async function joinExportTranscripts(
+  ctx: AppContext,
+  client: NeticClient,
+  rows: Row[],
+  modality: string | undefined,
+  csvPath: string | undefined,
+): Promise<{ rows: Row[]; stats: JoinStats; notes: string[] }> {
+  if (modality !== "call" || rows.some((r) => apiTranscript(r) !== undefined)) return { ...attachTranscripts(rows, undefined), notes: [] };
+  try {
+    return { ...(await withTranscripts(ctx, client, rows, csvPath)), notes: [] };
+  } catch (err) {
+    if (csvPath || !(err instanceof TranscriptSourceError)) throw err;
+    return { ...attachTranscripts(rows, undefined), notes: [`no call in the range has an API transcript, and no Calls Drill Down CSV was used: ${err.message}`] };
+  }
 }
