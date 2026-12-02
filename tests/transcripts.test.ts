@@ -5,6 +5,7 @@ import path from "node:path";
 import { csvLine } from "../src/csv.js";
 import {
   OUTBOUND_SPEAKERS,
+  TEXT_SPEAKERS,
   TranscriptSourceError,
   apiStats,
   attachTranscripts,
@@ -13,7 +14,9 @@ import {
   findDrilldownCsv,
   joinNotes,
   parseCsv,
+  postTransferTurns,
   searchable,
+  searchableRow,
   seededShuffle,
   snippets,
   transcriptFeatures,
@@ -160,6 +163,52 @@ describe("search", () => {
     expect(customer.map((p) => p.speaker)).toEqual(["Customer", "Customer"]);
     expect(snippets(customer, m, 40, 3)).toEqual([expect.stringMatching(/^Customer: .*book the tune up/)]);
     expect(searchable(outbound, "agent", OUTBOUND_SPEAKERS).map((p) => p.speaker)).toEqual(["CXR"]);
+  });
+
+  describe("team speakers", () => {
+    const row = {
+      transcript: "Agent: Hello.\nUser: Question about my warranty.\nAgent: Transferring you.",
+      postTransferTranscript: "Speaker 0: Billing, how can I help?\nSpeaker 100: My refund is late.\nSpeaker 0: I will check the refund.",
+    };
+    const refund = buildMatcher("refund", { match: "any", regex: false });
+    const warranty = buildMatcher("warranty", { match: "any", regex: false });
+    const texts = (speaker: "any" | "agent" | "user" | "team") => searchableRow(row, speaker).map((p) => p.text);
+
+    it("splits post-transfer Speaker N turns", () => {
+      expect(postTransferTurns(row.postTransferTranscript).map((t) => t.speaker)).toEqual(["Speaker 0", "Speaker 100", "Speaker 0"]);
+    });
+
+    it("searches only the post-transfer leg with team, and both legs with any", () => {
+      expect(refund.matches(texts("team"))).toBe(true);
+      expect(warranty.matches(texts("team"))).toBe(false);
+      expect(refund.matches(texts("any"))).toBe(true);
+      expect(warranty.matches(texts("any"))).toBe(true);
+      expect(refund.matches(texts("user"))).toBe(false);
+      expect(refund.matches(texts("agent"))).toBe(false);
+      expect(snippets(searchableRow(row, "team"), refund, 40, 5)).toEqual([
+        expect.stringMatching(/^Team leg, Speaker 100: My refund/),
+        expect.stringMatching(/^Team leg, Speaker 0: I will check the refund/),
+      ]);
+    });
+
+    it("finds Human agent turns in a text conversation with team, and nothing for a call without a team leg", () => {
+      const text = { transcript: "Agent: Hi.\nUser: Refund please.\nHuman agent: Refund approved.\nUser: Thanks." };
+      expect(turns(text.transcript, TEXT_SPEAKERS).map((t) => t.speaker)).toEqual(["Agent", "User", "Human agent", "User"]);
+      expect(searchableRow(text, "team", TEXT_SPEAKERS)).toEqual([{ speaker: "Human agent", text: "Refund approved." }]);
+      expect(searchableRow(text, "user", TEXT_SPEAKERS).map((t) => t.text)).toEqual(["Refund please.", "Thanks."]);
+      // With call labels, "Human agent:" stays inside the User turn and there is no team turn.
+      expect(searchableRow(text, "team")).toEqual([]);
+    });
+  });
+
+  it("notes the API's post-transfer coverage and why a CSV was read", () => {
+    const api = attachTranscripts([{ transcript: "Agent: a", postTransferTranscript: "Speaker 0: b" }, { transcript: "User: c", postTransferTranscript: null }], undefined);
+    expect(api.stats.postTransfer).toBe(1);
+    expect(joinNotes(api.stats)).toEqual(["transcripts from the API on 2 of 2 call(s)", "1 call(s) also have the team's leg after a live transfer (postTransferTranscript)"]);
+    expect(joinNotes({ ...api.stats, postTransfer: 0 }, "conversation")).toEqual(["transcripts from the API on 2 of 2 conversation(s)"]);
+    const csv = { source: "csv" as const, csvPath: "/x/drilldown_export_a.csv", csvFirst: "a", csvLast: "b", apiRows: 1, withTranscript: 1, matchedBlank: 0, unmatched: 0, ambiguous: 0, csvUnused: 0 };
+    expect(joinNotes({ ...csv, csvReason: "no_api_transcripts" })[0]).toMatch(/API returned no transcripts .* CSV fallback/);
+    expect(joinNotes({ ...csv, csvReason: "csv_path" })[0]).toMatch(/^transcripts from drilldown_export_a\.csv/);
   });
 
   it("reports API transcript coverage for outbound calls", () => {

@@ -1,0 +1,280 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { startFakeNetic, type FakeNetic, type FakeRow, type Seen, startServerAgainst, type ServerUnderTest } from "./fake-netic.js";
+
+/**
+ * The transcript tools against a fake Netic API that sends transcripts and
+ * summaries itself (spec v1.4.0). The transcript folder is an empty temp
+ * folder, so any CSV lookup would fail the call. Every value is invented.
+ */
+
+const CALL_DAY = "2026-11-20";
+const TEXT_DAY = "2026-11-21";
+const MONTH = { start: "2026-10-01", end: "2026-10-31" };
+
+function callRows(url: URL): FakeRow[] {
+  const transcripts = url.searchParams.get("include_transcript") === "all";
+  const summaries = url.searchParams.get("include_summary") === "true";
+  const base = { tenant: "Hoffmann STL", modality: "call", trade: "HVAC", reason: "r", subReason: "s", date: "11/20/2026 09:00" };
+  const rows: FakeRow[] = [
+    { ...base, id: "a1", phoneNumber: "+15555550101", category: "Booked", serviceTitanCallId: "7001" },
+    { ...base, id: "a2", phoneNumber: "+15555550102", category: "Transferred", serviceTitanCallId: "7002", transferredTo: "Dispatch" },
+    { ...base, id: "a3", phoneNumber: "+15555550103", category: "Handled", serviceTitanCallId: "7003" },
+  ];
+  if (transcripts) {
+    rows[0]!.transcript = "Agent: Thanks for calling.\nUser: My furnace makes a rattle.\nAgent: I booked a visit.";
+    rows[0]!.postTransferTranscript = null;
+    rows[1]!.transcript = "Agent: Hello.\nUser: I have a question about my invoice.\nAgent: Transferring you now.";
+    rows[1]!.postTransferTranscript = "Speaker 0: Billing desk, how can I help?\nSpeaker 100: The invoice total looks wrong.\nSpeaker 0: Let me check the warranty.";
+    rows[2]!.transcript = "";
+    rows[2]!.postTransferTranscript = null;
+  }
+  if (summaries) {
+    rows[0]!.callSummary = "Caller reported a furnace rattle; visit booked.";
+    rows[0]!.callSummaryIncludesHumanLeg = false;
+    rows[1]!.callSummary = "Caller asked about an invoice; transferred to billing.";
+    rows[1]!.callSummaryIncludesHumanLeg = true;
+    rows[2]!.callSummary = null;
+    rows[2]!.callSummaryIncludesHumanLeg = null;
+  }
+  return rows;
+}
+
+function textRows(url: URL): FakeRow[] {
+  const modality = url.searchParams.get("modality");
+  const transcripts = url.searchParams.get("include_transcript") === "all";
+  const base = { tenant: "Hoffmann STL", modality, reason: "r", subReason: "s", date: "11/21/2026 10:00", lastActivityAt: "2026-11-21T10:30:00-06:00", jobId: null };
+  const rows: FakeRow[] = [
+    { ...base, id: "t1", phoneNumber: "+15555550111", category: "Booked", textStatus: "completed", stoppedReason: null },
+    { ...base, id: "t2", phoneNumber: "+15555550112", category: "Handed off", textStatus: "stopped", stoppedReason: "human_takeover" },
+  ];
+  if (transcripts) {
+    rows[0]!.transcript = "Agent: Hi, this is the scheduling assistant.\nUser: Can someone look at my water heater?\nAgent: Booked for Tuesday.";
+    rows[1]!.transcript = "Agent: Hi there.\nUser: I want to talk about a refund.\nHuman agent: I can help with the refund today.";
+  }
+  return rows;
+}
+
+/** 3,600 calls, each with a short transcript: 36 pages at the transcript page cap of 100. */
+const MONTH_ROWS: FakeRow[] = Array.from({ length: 3600 }, (_, i) => ({
+  id: `m${i}`,
+  tenant: "Hoffmann STL",
+  date: "10/15/2026 12:00",
+  phoneNumber: "+15555550100",
+  category: i % 3 === 0 ? "Booked" : "Handled",
+  transcript: `Agent: Hello.\nUser: ${i % 10 === 0 ? "duct cleaning please" : "a question"}`,
+}));
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+let fake: FakeNetic;
+let server: ServerUnderTest;
+let client: Client;
+let seen: Seen[];
+let emptyDir: string;
+let outDir: string;
+
+beforeAll(async () => {
+  fake = await startFakeNetic();
+  fake.route(async (url) => {
+    if (!url.pathname.endsWith("/interactions")) return undefined;
+    const from = url.searchParams.get("createdOnOrAfter");
+    const modality = url.searchParams.get("modality");
+    if (modality === "call" && from === MONTH.start) {
+      await sleep(15);
+      return { rows: MONTH_ROWS };
+    }
+    if (modality === "call" && (from === CALL_DAY || from === "2026-11-10")) return { rows: callRows(url) };
+    if ((modality === "inbound_text" || modality === "recapture_text") && from === TEXT_DAY) return { rows: textRows(url) };
+    return undefined;
+  });
+  seen = fake.seen;
+  emptyDir = await fsp.mkdtemp(path.join(os.tmpdir(), "netic-no-csv-"));
+  outDir = await fsp.mkdtemp(path.join(os.tmpdir(), "netic-out-"));
+  server = await startServerAgainst(
+    fake,
+    { NETIC_TENANTS: "stl", NETIC_TENANT_STL_TOKEN: "fake-stl-token", NETIC_TRANSCRIPT_DIR: emptyDir, NETIC_OUTPUT_DIR: outDir },
+    "tools-transcripts-test",
+  );
+  client = server.client;
+});
+
+afterAll(async () => {
+  await server?.close();
+  await fake?.close();
+  if (emptyDir) await fsp.rm(emptyDir, { recursive: true, force: true });
+  if (outDir) await fsp.rm(outDir, { recursive: true, force: true });
+});
+
+type ToolResult = Awaited<ReturnType<Client["callTool"]>>;
+const textOf = (r: ToolResult) => (r.content as Array<{ type: string; text?: string }>).map((c) => c.text ?? "").join("\n");
+const interactionRequests = () => seen.filter((s) => s.url.pathname.endsWith("/interactions"));
+const callDay = { start: CALL_DAY, end: CALL_DAY };
+const textDay = { start: TEXT_DAY, end: TEXT_DAY };
+
+describe("inbound call transcripts from the API", () => {
+  it("requests include_transcript=all at pageSize 100 and reads no CSV", async () => {
+    seen.length = 0;
+    const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "rattle", ...callDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const req = interactionRequests();
+    expect(req.length).toBeGreaterThan(0);
+    for (const r of req) {
+      expect(r.url.searchParams.get("include_transcript")).toBe("all");
+      expect(r.url.searchParams.get("pageSize")).toBe("100");
+    }
+    const s = result.structuredContent as { matched: number; searched: number; notes: string[]; transcripts: { source: string } };
+    expect(s.matched).toBe(1);
+    expect(s.searched).toBe(2);
+    expect(s.transcripts.source).toBe("api");
+    expect(s.notes).toContain("transcripts from the API on 2 of 3 call(s)");
+    expect(s.notes.join(" ")).toMatch(/1 call\(s\) also have the team's leg after a live transfer/);
+    expect(textOf(result)).not.toMatch(/drilldown|Drill Down/);
+  });
+
+  it("searches the post-transfer leg with speaker=team, and any includes it", async () => {
+    const team = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "warranty", speaker: "team", ...callDay } });
+    const t = team.structuredContent as { matched: number; results: Array<{ id: string; snippets: string[] }> };
+    expect(t.matched).toBe(1);
+    expect(t.results[0]?.id).toBe("a2");
+    expect(t.results[0]?.snippets[0]).toMatch(/^Team leg, Speaker 0: .*warranty/);
+    const teamMissesAi = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "transferring", speaker: "team", ...callDay } });
+    expect((teamMissesAi.structuredContent as { matched: number }).matched).toBe(0);
+    const any = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "warranty rattle", ...callDay } });
+    expect((any.structuredContent as { matched: number }).matched).toBe(2);
+    const user = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "warranty", speaker: "user", ...callDay } });
+    expect((user.structuredContent as { matched: number }).matched).toBe(0);
+  });
+
+  it("returns the post-transfer leg as a second block", async () => {
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", ids: ["7002"], ...callDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const s = result.structuredContent as { calls: Array<{ id: string; transcript: string; postTransferTranscript?: string }> };
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0]?.transcript).toContain("invoice");
+    expect(s.calls[0]?.postTransferTranscript).toContain("Speaker 100:");
+    expect(textOf(result)).toMatch(/Transferring you now\.\n\n#### After the live transfer \(team leg\)\nSpeaker 0: Billing desk/);
+  });
+
+  it("refuses speaker=team on outbound before any request", async () => {
+    seen.length = 0;
+    const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", source: "outbound", query: "x", speaker: "team", ...callDay } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/speaker=team applies to source=inbound and text/);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("with csv_path, skips the API transcripts and reads that CSV", async () => {
+    seen.length = 0;
+    const csv = path.join(outDir, "drilldown_export_test.csv");
+    await fsp.writeFile(
+      csv,
+      '﻿Tenant,Phone Number,Date,Category,Total Call Duration,ServiceTitan Call ID,AI Call Transcript\r\nHoffmann STL,+15555550101,11/20/2026 09:00,Booked,,7001,"Agent: Hi.\nUser: From the CSV."\r\n',
+    );
+    const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "CSV", csv_path: csv, ...callDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    for (const r of interactionRequests()) expect(r.url.searchParams.has("include_transcript")).toBe(false);
+    const s = result.structuredContent as { matched: number; notes: string[] };
+    expect(s.matched).toBe(1);
+    expect(s.notes.join(" ")).toMatch(/drilldown_export_test\.csv .* on 1 of 3 call\(s\)/);
+    expect(s.notes.join(" ")).not.toMatch(/fallback/);
+  });
+
+  it("explains a missing CSV fallback when the API sends no transcripts", async () => {
+    const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "x", start: "2026-09-01", end: "2026-09-01" } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/The API returned no transcript for any of the \d+ call\(s\) in this range, and there is no CSV fallback/);
+  });
+});
+
+describe("text conversation transcripts", () => {
+  it("returns text meta columns and Agent, User, and Human agent turns", async () => {
+    seen.length = 0;
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", source: "text", ...textDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const req = interactionRequests();
+    expect(req.every((r) => r.url.searchParams.get("modality") === "inbound_text" && r.url.searchParams.get("include_transcript") === "all")).toBe(true);
+    const s = result.structuredContent as { calls: Array<Record<string, unknown>>; notes: string[] };
+    expect(Object.keys(s.calls[0]!)).toEqual(
+      expect.arrayContaining(["id", "date", "phoneNumber", "category", "reason", "subReason", "textStatus", "stoppedReason", "jobId", "lastActivityAt", "transcript"]),
+    );
+    expect(s.calls[0]).not.toHaveProperty("serviceTitanCallId");
+    expect(s.calls[1]?.stoppedReason).toBe("human_takeover");
+    expect(s.notes).toContain("transcripts from the API on 2 of 2 conversation(s)");
+  });
+
+  it("searches Human agent turns with speaker=team and the customer with speaker=user", async () => {
+    const team = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", source: "text", query: "refund", speaker: "team", ...textDay } });
+    const t = team.structuredContent as { matched: number; results: Array<{ id: string; snippets: string[] }> };
+    expect(t.matched).toBe(1);
+    expect(t.results[0]?.snippets).toEqual([expect.stringMatching(/^Human agent: I can help with the refund/)]);
+    const user = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", source: "text", query: "refund", speaker: "user", ...textDay } });
+    const u = user.structuredContent as { results: Array<{ snippets: string[] }> };
+    expect(u.results[0]?.snippets).toEqual([expect.stringMatching(/^User: I want to talk about a refund/)]);
+    const agent = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", source: "text", query: "refund", speaker: "agent", ...textDay } });
+    expect((agent.structuredContent as { matched: number }).matched).toBe(0);
+  });
+
+  it("takes modality=recapture_text and refuses modality on other sources", async () => {
+    seen.length = 0;
+    const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", source: "text", modality: "recapture_text", query: "water", ...textDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    expect(interactionRequests().every((r) => r.url.searchParams.get("modality") === "recapture_text")).toBe(true);
+    expect(textOf(result)).toMatch(/recapture text conversation transcripts/);
+    const bad = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", modality: "recapture_text", query: "x", ...textDay } });
+    expect(bad.isError).toBe(true);
+    expect(textOf(bad)).toMatch(/modality applies only to source=text/);
+  });
+});
+
+describe("summaries_only", () => {
+  it("requests include_summary without transcripts and returns summaries", async () => {
+    seen.length = 0;
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", summaries_only: true, ...callDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const req = interactionRequests();
+    expect(req.length).toBeGreaterThan(0);
+    for (const r of req) {
+      expect(r.url.searchParams.get("include_summary")).toBe("true");
+      expect(r.url.searchParams.has("include_transcript")).toBe(false);
+      expect(r.url.searchParams.get("pageSize")).toBe("1000");
+    }
+    const s = result.structuredContent as { selected: number; calls: Array<Record<string, unknown>>; notes: string[] };
+    expect(s.selected).toBe(2);
+    expect(s.calls[1]).toMatchObject({ id: "a2", callSummary: "Caller asked about an invoice; transferred to billing.", callSummaryIncludesHumanLeg: true });
+    expect(s.calls[0]).not.toHaveProperty("transcript");
+    expect(s.notes).toEqual(["call summaries from the API on 2 of 3 call(s)"]);
+  });
+
+  it("notes that summaries start 2026-11-18 when the range starts earlier", async () => {
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", summaries_only: true, start: "2026-11-10", end: CALL_DAY } });
+    const s = result.structuredContent as { notes: string[] };
+    expect(s.notes.join(" ")).toMatch(/summaries start 2026-11-18; calls before then have none \(1 of 3 call\(s\) in this range have no summary\)/);
+  });
+
+  it("refuses summaries_only outside inbound", async () => {
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", source: "text", summaries_only: true, ...textDay } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/summaries_only applies only to source=inbound/);
+  });
+});
+
+describe("a month of transcripts", () => {
+  it("walks 36 pages with at most 4 requests in flight", async () => {
+    seen.length = 0;
+    fake.resetInFlight();
+    const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "duct", ...MONTH } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const pages = interactionRequests().map((r) => Number(r.url.searchParams.get("page")));
+    expect(pages.sort((a, b) => a - b)).toEqual(Array.from({ length: 36 }, (_, i) => i + 1));
+    expect(fake.maxInFlight).toBeLessThanOrEqual(4);
+    expect(fake.maxInFlight).toBeGreaterThan(1);
+    const s = result.structuredContent as { matched: number; searched: number; totalRecords: number };
+    expect(s.searched).toBe(3600);
+    expect(s.matched).toBe(360);
+    expect(s.totalRecords).toBe(3600);
+  });
+});
