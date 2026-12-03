@@ -10,14 +10,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { loadConfig } from "../src/config.js";
 import { addDays } from "../src/dates.js";
 import { localDate, neticEnv, root } from "./env.js";
-import { neticTenantName } from "../src/leads.js";
-import { findDrilldownCsv } from "../src/transcripts.js";
 
 const env = neticEnv();
-const transcriptDir = loadConfig(env).transcriptDir;
+// An empty transcript folder proves the transcript tools read the API, not a Drill Down CSV.
+const transcriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "netic-smoke-no-csv-"));
 const tenants = [...loadConfig(env).tenants.keys()];
 const tenant = process.argv[2]?.toLowerCase() ?? tenants[0];
 if (!tenant || !tenants.includes(tenant)) {
@@ -96,10 +96,23 @@ try {
   await call("netic_count", { ...range, report: "scheduler_leads", group_by: ["Furthest Stage Reached", "recovered"] });
   await call("netic_export", { ...range, report: "interactions", modality: "call", filename: `smoke_${tenant}_interactions` });
   await call("netic_export", { ...range, report: "outbound_calls", format: "json", filename: `smoke_${tenant}_outbound` });
-  // Transcripts need a Calls Drill Down CSV for the tenant; without one the tools must say how to get it.
-  const hasCsv = await findDrilldownCsv(transcriptDir, neticTenantName(tenant)).then(() => true, () => false);
-  await call("netic_search_call_transcripts", { ...range, query: "membership", speaker: "user", group_by: ["category"], max_results: 0 }, !hasCsv, true);
-  await call("netic_get_call_transcripts", { ...range, sample: "random", limit: 1, max_chars_per_call: 300 }, !hasCsv, true);
+  // Spec v1.4.0: inbound transcripts come from the API. The server under test points
+  // NETIC_TRANSCRIPT_DIR at an empty folder, so any CSV lookup would fail these.
+  await call("netic_search_call_transcripts", { ...range, query: "membership", speaker: "user", group_by: ["category"], max_results: 0 }, false, true);
+  await call("netic_search_call_transcripts", { ...range, query: "appointment", speaker: "team", max_results: 0 }, false, true);
+  await call("netic_get_call_transcripts", { ...range, sample: "random", limit: 1, max_chars_per_call: 300 }, false, true);
+  await call("netic_get_call_transcripts", { tenant, start: end, end, summaries_only: true, limit: 2, max_chars_per_call: 200 }, false, true);
+  await call("netic_get_call_transcripts", { ...range, source: "text", limit: 1, max_chars_per_call: 300 }, false, true);
+  await call("netic_get_text_messages", { tenant, start: end, end, max_rows: 5, fields: ["sent_at", "sender"] });
+  await call("netic_count", { ...range, report: "text_messages", group_by: ["sender"] });
+  await call("netic_get_interactions", { tenant, start: end, end, modality: "inbound_text", max_rows: 5, fields: ["date", "category", "textStatus", "stoppedReason"] });
+  await call("netic_get_sms_consent", { tenant, max_rows: 1 }, false, true);
+  // One month of inbound call transcripts: must finish inside the client's 60 s timeout.
+  const monthEnd = localDate(-1);
+  const monthStart = addDays(monthEnd, -29);
+  const t0 = Date.now();
+  await call("netic_search_call_transcripts", { tenant, start: monthStart, end: monthEnd, query: "warranty", max_results: 0 }, false, true);
+  console.log(`MONTH OF TRANSCRIPTS ${tenant} ${monthStart}..${monthEnd}: ${((Date.now() - t0) / 1000).toFixed(1)} s`);
   await call("netic_api_call", { tenant, path: "/api/public/metrics/bookings/referrer", params: { createdOnOrAfter: start, createdBefore: end, pageSize: 1 }, max_items: 1 }, false, true);
   await call("netic_api_call", { tenant, path: "/api/public/metrics/web/leads" }, true);
   await call("netic_get_referrer_bookings", { tenant: "not-a-tenant", start, end }, true);

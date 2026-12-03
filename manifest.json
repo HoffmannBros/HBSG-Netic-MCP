@@ -2,9 +2,9 @@
   "manifest_version": "0.4",
   "name": "hbsg-netic",
   "display_name": "Netic (Hoffmann Brothers)",
-  "version": "0.5.0",
-  "description": "Read Netic AI agent and online booking data: inbound interactions, bookings, scheduler sessions and leads, outbound calls, inbound call transcripts, utilization, counts, and exports.",
-  "long_description": "Connects Claude to the Netic Reports Export API for Hoffmann Brothers' brands. Ask how many calls the Netic agent booked by lead source, where online scheduler sessions drop off, which technicians turned leads, what outbound CSR calls were about, or how booked each business unit is on the Utilization Board, for any date range. Counts walk every page, and exports write CSV or JSON files of any size. Read-only: the extension never creates leads or changes anything in Netic.\n\nSetup: Netic issues one token per tenant. Fill in a name and token for each tenant you use (the names default to stl, nash, blue, and ferg). Tokens are stored in your OS keychain. Leave unused slots blank.\n\nExports are saved to the export folder you choose (default: Documents/Netic Reports).\n\nInbound AI call transcripts are not in the Netic API yet. To search or classify calls by what was said, export the Calls Drill Down from the Netic dashboard (Analytics) into the transcript folder (default: Downloads).",
+  "version": "0.6.0",
+  "description": "Read Netic AI agent and online booking data: inbound calls and texts with transcripts and summaries, SMS messages, SMS consent, bookings, scheduler sessions and leads, outbound calls, utilization, counts, and exports.",
+  "long_description": "Connects Claude to the Netic Reports Export API for Hoffmann Brothers' brands. Ask how many calls the Netic agent booked by lead source, where online scheduler sessions drop off, which technicians turned leads, what outbound CSR calls were about, or how booked each business unit is on the Utilization Board, for any date range. Counts walk every page, and exports write CSV or JSON files of any size. Read-only: the extension never creates leads or changes anything in Netic.\n\nSetup: Netic issues one token per tenant. Fill in a name and token for each tenant you use (the names default to stl, nash, blue, and ferg). Tokens are stored in your OS keychain. Leave unused slots blank.\n\nExports are saved to the export folder you choose (default: Documents/Netic Reports).\n\nInbound AI call and text transcripts, call summaries (from about 2026-11-18), per-message SMS history, and SMS consent come straight from the Netic API. A Calls Drill Down CSV in the transcript folder is only a fallback for calls the API returns no transcript for.",
   "author": {
     "name": "Justin Schmidt",
     "email": "justin+ai@justinschmidt.me"
@@ -37,7 +37,9 @@
   },
   "tools": [
     { "name": "netic_list_tenants", "description": "List the configured Netic tenant names" },
-    { "name": "netic_get_interactions", "description": "Inbound calls, texts, and recapture texts handled by Netic" },
+    { "name": "netic_get_interactions", "description": "Inbound calls, texts, and recapture texts handled by Netic, with optional transcripts, call summaries, and text status" },
+    { "name": "netic_get_text_messages", "description": "Every SMS message sent or received, by sender (customer, AI, or human agent)" },
+    { "name": "netic_get_sms_consent", "description": "SMS consent by phone or customer, with counts by status and campaign eligibility" },
     { "name": "netic_get_scheduler_sessions", "description": "Online scheduler sessions, booked and abandoned" },
     { "name": "netic_get_scheduler_leads", "description": "Online scheduler leads (the dashboard export) with bounce follow-up flags and a summary" },
     { "name": "netic_get_scheduler_bookings", "description": "Jobs booked through the online scheduler" },
@@ -45,8 +47,8 @@
     { "name": "netic_get_referrer_bookings", "description": "Referrer (RGL) bookings" },
     { "name": "netic_get_outbound_calls", "description": "Outbound CSR calls with summaries, QA scorecard columns, and optional transcripts" },
     { "name": "netic_get_utilization", "description": "Utilization Board: % booked per business unit and group per day, live or point in time" },
-    { "name": "netic_search_call_transcripts", "description": "Search inbound AI or outbound CSR call transcripts and count matching calls" },
-    { "name": "netic_get_call_transcripts", "description": "Read inbound AI or outbound CSR call transcripts in batches for review or classification" },
+    { "name": "netic_search_call_transcripts", "description": "Search inbound AI call, text conversation, or outbound CSR call transcripts and count matches" },
+    { "name": "netic_get_call_transcripts", "description": "Read inbound call, text, or outbound CSR transcripts, or inbound call summaries, in batches for review or classification" },
     { "name": "netic_count", "description": "Count every row of a report grouped by up to three columns, sum utilization hours, or average a numeric column such as the outbound QA score" },
     { "name": "netic_export", "description": "Write every row of a report to a CSV or JSON file" },
     { "name": "netic_api_call", "description": "Call a Netic report path directly (GET only)" }
@@ -126,7 +128,7 @@
     "transcript_dir": {
       "type": "directory",
       "title": "Transcript CSV folder",
-      "description": "Where you save the dashboard's Calls Drill Down CSV exports (they carry the inbound call transcripts the API lacks). The newest one for each tenant is used.",
+      "description": "Optional fallback: where you save the dashboard's Calls Drill Down CSV exports. Used only when the API returns no transcript for a range. The newest one for each tenant is used.",
       "required": false,
       "default": "${DOWNLOADS}"
     }

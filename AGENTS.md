@@ -3,11 +3,10 @@
 ## What this is
 
 Claude Desktop extension (.mcpb) for the Netic Reports Export API: the read-only,
-tenant-scoped JSON version of the Netic dashboard CSV exports (inbound interactions, TGL,
-scheduler and referrer bookings, scheduler sessions, outbound CSR call transcripts), plus the
-Utilization Board and inbound AI call transcripts joined from the dashboard's Calls Drill Down
-CSV. One
-bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by esbuild into
+tenant-scoped JSON version of the Netic dashboard CSV exports (inbound interactions with call
+and text transcripts and summaries, per-message SMS, TGL, scheduler and referrer bookings,
+scheduler sessions, outbound CSR calls), plus the Utilization Board and SMS consent (spec
+v1.4.0). One bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by esbuild into
 `server/index.cjs` with no shipped node_modules.
 
 ## Session start
@@ -37,20 +36,23 @@ bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by esbuild into
 | `src/context.ts` | One client per tenant; `clientFor` refuses unknown tenants |
 | `src/client.ts` | GET-only Netic client; path guard, preflight, hints, errors |
 | `src/endpoints.ts` | The report endpoints: paths, date param names, range limits, default columns |
-| `src/dates.ts` | Inclusive-range validation, range splitting |
-| `src/paging.ts` | Auto-paging over the `{data, pagination}` envelope; `walkRange` splits long utilization ranges and halves a window that returns a server error |
+| `src/dates.ts` | Inclusive-range validation, range splitting, ISO-instant checks |
+| `src/timezone.ts` | `tenantTimeZone` (from one utilization call, cached) and `dayWindow` (local days to offset timestamps, DST-safe) |
+| `src/paging.ts` | Auto-paging over the `{data, pagination}` envelope; `walkRange` splits long utilization ranges and halves a window that returns a server error; concurrent page fetches; `walkCursor` for sms-consent |
 | `src/utilization.ts` | Board cell text, % booked formula, name filter, footer notes |
 | `src/leads.ts` | Online scheduler leads: inclusion rule, export columns, repeat and follow-up flags, summary |
-| `src/transcripts.ts` | Calls Drill Down CSV: parse, find the newest per tenant, join to interactions, search, snippets, batching |
+| `src/transcripts.ts` | Transcript parsing (API calls, texts, post-transfer leg), search, snippets, batching; Calls Drill Down CSV fallback join |
 | `src/tools/transcripts.ts` | `netic_search_call_transcripts`, `netic_get_call_transcripts`, and `withTranscripts`, shared with export |
 | `src/tools/leads.ts` | `netic_get_scheduler_leads` and `collectLeads`, shared with count and export |
 | `src/rows.ts`, `src/aggregate.ts` | `where` filter, column choice, `RowScan` (derived columns, column warnings), grouped counts, utilization sums, averages |
 | `src/scorecard.ts`, `src/tools/scorecard.ts` | Outbound QA scorecard: parse `analysis`, the `qa_*` columns, the derived `outbound_scorecard_items` report |
+| `src/consent.ts`, `src/tools/consent.ts` | `netic_get_sms_consent`: cursor walk, status counts, `campaignEligible` |
 | `src/csv.ts` | Streaming CSV and JSON export spool |
 | `src/format.ts` | Markdown tables, the result footer, error text |
 | `src/tools/*.ts` | tenants, reports (incl. utilization), leads, transcripts, aggregate (count and sum), export, raw |
 | `src/schema-compat.ts` | Restamps tool schemas as JSON Schema 2020-12 |
 | `scripts/probe.ts` | Live spec-versus-API checks |
+| `tests/fake-netic.ts` | Shared fake Netic API for tests that drive the built server |
 | `scripts/smoke.ts`, `scripts/handshake.ts`, `scripts/pack.sh` | Live smoke, stdio check, bundle |
 | `docs/vendor/` | Netic's OpenAPI spec and intro doc, as received |
 | `docs/netic-api.md` | Spec summary plus dated live findings |
@@ -60,7 +62,8 @@ bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by esbuild into
 
 - **GET only. Never touch `/api/public/metrics/web/leads`.** The same tenant token submits
   real leads into a live tenant. The client refuses any other method and that path, the raw
-  tool refuses it, and the probe never calls it.
+  tool refuses it, and the probe never calls it. The only path allowed outside
+  `/api/public/metrics/` is exactly `/api/public/sms-consent` (`assertAllowedPath`).
 - **No silent default tenant.** Every tool requires `tenant`. An unknown tenant is an error
   that lists the configured names.
 - Never commit, print, or paste tokens. `scripts/pack.sh` fails on a JWT-shaped string
@@ -86,9 +89,15 @@ bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by esbuild into
 - `calls/outbound` returns CSV unless `format=json`. The client always sends `format=json`.
   Transcripts are huge; `include_transcript` defaults to false.
 - Scheduler session values are all strings, including counts and yes/no flags.
-- Interactions carry 14 columns the spec omits (call durations, transfer and post-transfer
-  outcome, `jobId`, `bookedByOther`); see "Live findings" in `docs/netic-api.md`.
-- Utilization is not in the vendor spec. It takes `startDate`/`endDate` (not
+- Interactions: `include_transcript=ai|all` caps `pageSize` at 100 and `include_summary=true`
+  at 1000 (400 with `maxPageSize` above); `pageCapFor` clamps walkers. Pages of 1000 or fewer
+  rows are fetched 4 at a time (no 429s at 6, live 2026-12-02). Call summaries exist only from
+  about 2026-11-18. `activitySince` needs a text modality and a creation window of at most 45
+  days. Text rows carry `textStatus`, `stoppedReason`, and `last*At` columns.
+- `texts/messages` takes `sentAtOrAfter`/`sentBefore` as ISO timestamps with an offset,
+  half-open, and returns CSV unless `format=json` (the client forces it). Tools turn local days
+  into that window with `dayWindow(tenantTimeZone)`; it is never split by days.
+- Utilization takes `startDate`/`endDate` (not
   `createdOnOrAfter`), at most 31 inclusive days per request, and optional `snapshotDate` and
   `snapshotTime`. `percentBooked: null` is the board's "No shifts". Group rows already include
   their member units; never add both. Rows carry no customer PII.
@@ -97,13 +106,11 @@ bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by esbuild into
   and inbound interactions. It is not in `REPORTS`, so probe, raw, and `rawGet` never see it.
   The export's Last Known Step is not in the public API. Copied values stay untrimmed to
   match the export.
-- Inbound AI call transcripts are not in the public API (probed 2026-09-30). They come from the
-  dashboard's Calls Drill Down CSV (`AI Call Transcript` column), found as the newest
-  `drilldown_export*.csv` for the tenant in `NETIC_TRANSCRIPT_DIR` (default Downloads). The
-  texts export has the same file name and no transcript. The CSV has no interaction id, so the
-  join is phone plus minute, then ServiceTitan call id, then total duration. A CSV whose Tenant
-  differs from the API rows' `tenant` is refused. If the API ever sends `aiCallTranscript`,
-  `transcript`, or `callTranscript`, that wins and no CSV is read. A month of one tenant is
+- Inbound transcripts come from the API (`include_transcript=all`): calls use `Agent:`/`User:`,
+  the post-transfer leg `Speaker N:` (N can be 0, 1, 100, 101), texts `Agent:`/`User:`/
+  `Human agent:` plus web-form lines that are not speakers. The Calls Drill Down CSV
+  (newest `drilldown_export*.csv` in `NETIC_TRANSCRIPT_DIR`) is a fallback only: read when
+  `csv_path` is passed or no row in the range has an API transcript. A month of one tenant is
   over a million tokens, so the tools search and batch server-side; never return them all.
 - Tool results must carry their rows in `structuredContent`: when it is present, Claude's
   client shows the model only that, not the text. The same goes for anything the model must

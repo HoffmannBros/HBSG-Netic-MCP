@@ -2,9 +2,9 @@
 
 A Claude Desktop extension that connects Claude to the Netic Reports Export API for Hoffmann
 Brothers' brands. Netic runs the AI voice agent, texting, and online scheduler; this extension
-reads the same rows as the Netic dashboard CSV exports: inbound interactions, scheduler
-sessions and bookings, technician TGL and referrer bookings, outbound CSR calls, and the
-Utilization Board.
+reads the same rows as the Netic dashboard CSV exports: inbound interactions (with call and
+text transcripts and call summaries), every SMS message, SMS consent, scheduler sessions and
+bookings, technician TGL and referrer bookings, outbound CSR calls, and the Utilization Board.
 
 It is read-only. It never creates leads or changes anything in Netic.
 
@@ -38,6 +38,9 @@ How booked is Blue Sky's HVAC Service group tomorrow, and how full was it at 8 A
 Blue Sky % booked per business unit for last week.
 Who bounced off the Blue Sky online scheduler yesterday and hasn't come back?
 STL online scheduler bounces by Service and UTM source this month.
+Classify last week's Nashville escalations by what the caller wanted.
+How many STL text messages did human agents send yesterday, by agent?
+Is this customer's phone number eligible for promotional texts?
 ```
 
 ## What Claude can do
@@ -45,7 +48,11 @@ STL online scheduler bounces by Service and UTM source this month.
 | Tool | Purpose |
 |---|---|
 | `netic_list_tenants` | Configured tenant names |
-| `netic_get_interactions` | Inbound calls, texts, or recapture texts (pick a modality) |
+| `netic_get_interactions` | Inbound calls, texts, or recapture texts (pick a modality); optional `include_transcript`, `include_summary`, and `activity_since`; texts carry `textStatus` and `stoppedReason` |
+| `netic_get_text_messages` | One row per SMS (customer, AI, or human agent), for any day range in the tenant's time zone |
+| `netic_search_call_transcripts` | Search inbound call, text, or outbound transcripts by what was said, and count matches |
+| `netic_get_call_transcripts` | Read transcripts in batches for review or classification; `summaries_only` returns Netic's call summaries (from about 2026-11-18), the cheap way to classify many calls |
+| `netic_get_sms_consent` | SMS consent by phone or ServiceTitan customer, with status counts and campaign eligibility |
 | `netic_get_scheduler_sessions` | Online scheduler sessions, booked and abandoned, with the last step reached |
 | `netic_get_scheduler_leads` | The dashboard's "online scheduler leads" export, plus repeat, rebooked, contacted-later, and recovered flags and a bounce summary |
 | `netic_get_scheduler_bookings` | Jobs booked through the online scheduler, with UTMs and click ids |
@@ -68,6 +75,10 @@ day, and over 100% means overbooked. Group rows (Blue Sky's HVAC Service group i
 Service and HVAC Maintenance units) already include their member units, so don't add the two.
 Live is the default; a snapshot date (and optional time) is the board's Point in time. Netic
 allows 31 days per request, and longer ranges are split automatically.
+
+Inbound call and text transcripts come straight from the Netic API; no dashboard export is
+needed. If the API returns no transcript for a range, the tools fall back to the newest
+Calls Drill Down CSV for the tenant in the transcript folder (default: Downloads).
 
 CSV files are UTF-8 with a byte-order mark and CRLF line endings, so Excel opens them cleanly
 on Windows. Existing files are never overwritten; a numeric suffix is added instead.

@@ -2,9 +2,10 @@
 
 Handoff state for HBSG-Netic-MCP.
 
-**Last updated:** 2026-12-02 (Netic spec v1.4.0 received: inbound transcripts, summaries, SMS messages, text status, and SMS consent are in the API, checked live on nash; plan written at `docs/plans/2026-12-02-v0.6.0-spec-1.4.md`, nothing built. Before that, 2026-11-17: inbound call-scoring investigated, nothing built; before that: v0.5.0 pushed, tagged, and released: visible columns and
-warnings, utilization split on a server error, outbound QA scorecards. Smoke passes on all
-four tenants. Not yet installed in Claude Desktop; v0.4.0 is still installed)
+**Last updated:** 2026-12-02 (v0.6.0 built on `feat/v0.6.0-spec-1.4` from the spec v1.4.0 plan,
+not pushed or merged to `main`. All five work items merged; gate 297 pass; pack passes; smoke
+passes on nash, blue, ferg; **stl fails one check**: a month of inbound call transcripts takes
+over the client's 60 s. See "v0.6.0" below.)
 
 ## Goal
 
@@ -40,6 +41,36 @@ inline rows; done), `~/.claude/plans/c-users-justin-schmidt-downloads-online-foa
 | Install v0.3.0 in Claude Desktop | done 2026-09-30: installed over v0.2.0, both test questions answered correctly |
 | Install v0.4.0 in Claude Desktop | done before 2026-10-22 (date not recorded): the transcript tools show up in the connector |
 | Tag and GitHub Release | done: `v0.5.0` 2026-11-11 (`v0.4.0` 2026-10-22, `v0.3.0` 2026-09-30, `v0.2.0` before it; v0.1.0 was never released) |
+
+## v0.6.0 (built 2026-12-02 on `feat/v0.6.0-spec-1.4`; not pushed, not merged)
+
+Plan: `docs/plans/2026-12-02-v0.6.0-spec-1.4.md`, run with `/jtron9k-run-plan` (W1-A, W1-B,
+W2-A, W2-B, W2-C by sub-sessions; W3 by the parent).
+
+- Inbound call and text transcripts from the API (`include_transcript=all`, 100-row pages, 4
+  in flight); the Drill Down CSV is a fallback. `source=text`, `speaker=team` (post-transfer
+  leg), `summaries_only` (call summaries, from about 2026-11-18).
+- `netic_get_text_messages` and `report=text_messages` (local days to offset timestamps via
+  the tenant time zone); interactions `include_transcript`, `include_summary`,
+  `activity_since`; text status columns.
+- `netic_get_sms_consent` (the one path outside `/api/public/metrics/`). Full walk: nash 7,323
+  rows in 4.2 s, blue 8,239 in 4.8 s, stl 20.8 s through the tool.
+- Vendor spec v1.4.0, spec keys, probe checks: no new drift on all four tenants.
+- Verified: `npm test` 297 pass; `npm run pack` passes (`dist/hbsg-netic-0.6.0.mcpb`, 16
+  tools); smoke OK on nash, blue, ferg with the transcript folder pointed at an empty temp dir.
+  One month of inbound transcripts: nash 19.1 s, blue 31.8 s, ferg 5.7 s.
+
+Open:
+
+- **stl month of transcripts times out.** stl has about 3,000 calls a week (13 s per week of
+  transcripts), so a month is about 130 pages and over 60 s at 4 in flight. Needs a decision:
+  higher concurrency (8 untested for 429s), a time budget that returns a partial result with a
+  resume hint, steering big ranges to `summaries_only`, or some mix.
+- `csv_path` means "use this CSV" in the transcript tools but "fallback only" in
+  `netic_export`; make export match.
+- `pack.sh` needs `unzip`, which this machine lacks; pack ran with a temporary Python stand-in
+  on PATH. Consider a Node or Python check in the script.
+- `package-lock.json` still says 0.1.0 (stale since v0.1.0; pack does not check it).
 
 ## v0.5.0 (released 2026-11-11; not yet installed)
 
@@ -78,8 +109,8 @@ Left for later:
 
 ## Next actions, in order
 
-0. Run the v0.6.0 plan in a fresh session: `/jtron9k-run-plan docs/plans/2026-12-02-v0.6.0-spec-1.4.md`.
-   It replaces the Drill Down CSV with API transcripts (Netic shipped asks 1 and 3).
+0. Decide the stl month-of-transcripts timeout fix (v0.6.0 open items), rerun smoke on stl,
+   then push `feat/v0.6.0-spec-1.4`, merge to `main`, tag, and release on Justin's go-ahead.
 0b. Install `dist/hbsg-netic-0.5.0.mcpb` in Claude Desktop over v0.4.0 and try: "average
    outbound QA score by CSR for NASH last week, and which scorecard items score lowest?"
 1. Try v0.4.0 in Claude Desktop: "classify last week's NASH escalations by what the caller
