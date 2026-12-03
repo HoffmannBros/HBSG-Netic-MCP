@@ -2,9 +2,10 @@
 
 Handoff state for HBSG-Netic-MCP.
 
-**Last updated:** 2026-12-02 (v0.6.0 built on `feat/v0.6.0-spec-1.4` from the spec v1.4.0 plan,
-not pushed or merged to `main`. W1-A to W2-C plus W2-D (time budget) merged; gate 303 pass;
-pack passes; smoke OK on all four tenants. See "v0.6.0" below.)
+**Last updated:** 2026-12-02 (v0.6.0 released: spec v1.4.0, API transcripts, call summaries,
+SMS messages, SMS consent, transcript time budget. Merged to `main`, tagged, GitHub Release
+with `dist/hbsg-netic-0.6.0.mcpb`. Gate 303 pass; smoke OK on all four tenants. Not yet
+installed in Claude Desktop.)
 
 ## Goal
 
@@ -41,7 +42,7 @@ inline rows; done), `~/.claude/plans/c-users-justin-schmidt-downloads-online-foa
 | Install v0.4.0 in Claude Desktop | done before 2026-10-22 (date not recorded): the transcript tools show up in the connector |
 | Tag and GitHub Release | done: `v0.5.0` 2026-11-11 (`v0.4.0` 2026-10-22, `v0.3.0` 2026-09-30, `v0.2.0` before it; v0.1.0 was never released) |
 
-## v0.6.0 (built 2026-12-02 on `feat/v0.6.0-spec-1.4`; not pushed, not merged)
+## v0.6.0 (released 2026-12-02; not yet installed)
 
 Plan: `docs/plans/2026-12-02-v0.6.0-spec-1.4.md`, run with `/jtron9k-run-plan` (W1-A, W1-B,
 W2-A, W2-B, W2-C by sub-sessions; W3 by the parent).
@@ -110,16 +111,16 @@ Left for later:
 
 ## Next actions, in order
 
-0. Push `feat/v0.6.0-spec-1.4`, merge to `main`, tag, and release on Justin's go-ahead.
-0b. Install `dist/hbsg-netic-0.5.0.mcpb` in Claude Desktop over v0.4.0 and try: "average
-   outbound QA score by CSR for NASH last week, and which scorecard items score lowest?"
-1. Try v0.4.0 in Claude Desktop: "classify last week's NASH escalations by what the caller
-   wanted" (needs a NASH Calls Drill Down CSV in Downloads).
-2. Send Netic the asks in `docs/netic-requests.md` (transcripts in the API, interaction id in
-   the CSVs, text conversations, scheduler-bookings timeouts). When they ship transcripts,
-   `npm run probe` shows it under `transcriptKeys` and the tools switch to the API on their own.
-3. Share the release with the team:
-   https://github.com/HoffmannBros/HBSG-Netic-MCP/releases/tag/v0.5.0 (v0.2.0 to v0.4.0
+1. Install `dist/hbsg-netic-0.6.0.mcpb` in Claude Desktop over v0.4.0 and try: "classify last
+   week's NASH escalations by what the caller wanted" (no CSV needed now), an STL month search
+   (expect a partial result with a continue point), and "average outbound QA score by CSR for
+   NASH last week".
+2. Fix the v0.6.0 open items: a time budget for `netic_export include_transcripts`, and
+   `csv_path` meaning the same in export as in the transcript tools.
+3. Send Netic the still-open asks in `docs/netic-requests.md` (2, 4, and 5: interaction id in
+   the CSVs, scheduler-bookings timeouts, inbound CSR call scores).
+4. Share the release with the team:
+   https://github.com/HoffmannBros/HBSG-Netic-MCP/releases/tag/v0.6.0 (v0.2.0 to v0.5.0
    were never announced either).
 4. Build the Cowork daily bounced digest on top of `netic_get_scheduler_leads` (`booked=no,
    exclude_recovered=true, start=end=yesterday`).
