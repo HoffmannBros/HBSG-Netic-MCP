@@ -175,7 +175,7 @@ const callParams = { modality: "call", createdOnOrAfter: "2026-11-01", createdBe
  * sooner, so a concurrent walk sees them complete out of order. Tracks the
  * most requests in flight at once.
  */
-function pagedClient(total: number, opts: { failPage?: number } = {}) {
+function pagedClient(total: number, opts: { failPage?: number; delay?: (page: number) => number } = {}) {
   const requests: Array<{ page: number; pageSize: number }> = [];
   let inFlight = 0;
   let maxInFlight = 0;
@@ -187,7 +187,7 @@ function pagedClient(total: number, opts: { failPage?: number } = {}) {
     inFlight += 1;
     maxInFlight = Math.max(maxInFlight, inFlight);
     try {
-      await new Promise((r) => setTimeout(r, Math.max(1, 20 - page * 2)));
+      await new Promise((r) => setTimeout(r, opts.delay ? opts.delay(page) : Math.max(1, 20 - page * 2)));
       if (page === opts.failPage) {
         return new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "content-type": "application/json" } });
       }
@@ -302,6 +302,66 @@ describe("walkPages with concurrency", () => {
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(NeticApiError);
     expect(kept).toHaveLength(200);
+  });
+});
+
+describe("walkPages with a time budget", () => {
+  const transcripts = { ...callParams, include_transcript: "all" };
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `r${i}`);
+
+  it("stops issuing pages at the deadline, takes the pages in flight, and returns contiguous rows", async () => {
+    // 30 pages of 20 ms each; a 70 ms budget covers a few rounds of 4.
+    const fake = pagedClient(3000, { delay: () => 20 });
+    const r = await walkPages(fake.client, INTERACTIONS, transcripts, { pageSize: 100, maxRows: Infinity, concurrency: 4, deadline: Date.now() + 70 });
+    expect(r.timedOut).toBe(true);
+    expect(r.hasMore).toBe(true);
+    expect(r.pages).toBeGreaterThan(1);
+    expect(r.pages).toBeLessThan(30);
+    expect(r.nextPage).toBe(r.pages + 1);
+    expect(r.rows.map((x) => x.id)).toEqual(ids(r.pages * 100));
+    expect(r.totalRecords).toBe(3000);
+    // Every page requested was taken: nothing in flight was dropped, nothing past it was asked for.
+    expect(fake.requests.map((q) => q.page).sort((a, b) => a - b)).toEqual(Array.from({ length: r.pages }, (_, i) => i + 1));
+  });
+
+  it("is not timed out when the walk finishes before the deadline", async () => {
+    const fake = pagedClient(650);
+    const r = await walkPages(fake.client, INTERACTIONS, transcripts, { pageSize: 100, maxRows: Infinity, concurrency: 4, deadline: Date.now() + 60_000 });
+    expect(r).toMatchObject({ timedOut: false, hasMore: false, matched: 650 });
+    expect(r.nextPage).toBeUndefined();
+  });
+
+  it("past hardDeadline drops a slow page and every page after it, even ones that arrived", async () => {
+    // Page 3 hangs; pages 4 and 5 arrive quickly but come after the gap.
+    const fake = pagedClient(1000, { delay: (page) => (page === 3 ? 2000 : 5) });
+    const now = Date.now();
+    const kept: unknown[] = [];
+    const r = await walkPages(fake.client, INTERACTIONS, transcripts, {
+      pageSize: 100,
+      maxRows: Infinity,
+      concurrency: 4,
+      deadline: now + 10_000,
+      hardDeadline: now + 150,
+      onRows: (rows) => void kept.push(...rows.map((x) => x.id)),
+    });
+    expect(Date.now() - now).toBeLessThan(1500);
+    expect(r).toMatchObject({ timedOut: true, hasMore: true, pages: 2, nextPage: 3, scanned: 200 });
+    expect(kept).toEqual(ids(200));
+    expect(fake.requests.map((q) => q.page)).toEqual(expect.arrayContaining([4, 5]));
+  });
+
+  it("walkRange reports where to resume", async () => {
+    const fake = pagedClient(3000, { delay: () => 20 });
+    const r = await walkRange(fake.client, "interactions", transcripts, "2026-11-01", "2026-11-30", {
+      pageSize: 100,
+      maxRows: Infinity,
+      concurrency: 4,
+      deadline: Date.now() + 70,
+    });
+    expect(r.timedOut).toBe(true);
+    expect(r.hasMore).toBe(true);
+    expect(r.resumeAt).toEqual({ start: "2026-11-01", end: "2026-11-30", page: r.pages + 1 });
+    expect(r.rows).toHaveLength(r.pages * 100);
   });
 });
 

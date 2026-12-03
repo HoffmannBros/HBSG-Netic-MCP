@@ -9,7 +9,7 @@ import { rangeNotes, walkRange } from "../paging.js";
 import { RowScan, columnWarnings, dropColumns, project, type ColumnSource } from "../rows.js";
 import { utilizationNotes } from "../utilization.js";
 import { TRANSCRIPT_FIELDS, TranscriptSourceError, apiTranscript, attachTranscripts, joinNotes, type JoinStats } from "../transcripts.js";
-import { csvPathArg, withTranscripts } from "./transcripts.js";
+import { TRANSCRIPT_PAGE_CONCURRENCY, csvPathArg, withTranscripts } from "./transcripts.js";
 import { LEADS_LABEL, LEADS_REPORT, checkContactsArg, collectLeads, repeatWindowArg, type FollowUpInfo } from "./leads.js";
 import { SCORECARD_LABEL, SCORECARD_REPORT, walkScorecardItems } from "./scorecard.js";
 import {
@@ -136,6 +136,7 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
             maxRows: args.max_rows,
             filter: scan.filter,
             onRows: joinTranscripts ? undefined : write,
+            concurrency: joinTranscripts ? TRANSCRIPT_PAGE_CONCURRENCY : undefined,
           });
           let joinedNotes: string[] = [];
           if (joinTranscripts) {
