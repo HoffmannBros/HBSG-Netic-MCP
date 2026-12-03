@@ -2,8 +2,9 @@
 
 Handoff state for HBSG-Netic-MCP.
 
-**Last updated:** 2026-12-03 (fixes from the 2026-12-02 live test in the working tree, not
-committed; see the first section below. Before that, 2026-12-02: v0.6.0 released: spec v1.4.0, API transcripts, call summaries,
+**Last updated:** 2026-12-03 (v0.7.0 released: fixes from the 2026-12-02 live test, see the
+first section below; `dist/hbsg-netic-0.7.0.mcpb`, not yet installed. Before that, 2026-12-02:
+v0.6.0 released: spec v1.4.0, API transcripts, call summaries,
 SMS messages, SMS consent, transcript time budget. Merged to `main`, tagged, GitHub Release
 with `dist/hbsg-netic-0.6.0.mcpb`. Gate 303 pass; smoke OK on all four tenants. Not yet
 installed in Claude Desktop.)
@@ -43,7 +44,7 @@ inline rows; done), `~/.claude/plans/c-users-justin-schmidt-downloads-online-foa
 | Install v0.4.0 in Claude Desktop | done before 2026-10-22 (date not recorded): the transcript tools show up in the connector |
 | Tag and GitHub Release | done: `v0.5.0` 2026-11-11 (`v0.4.0` 2026-10-22, `v0.3.0` 2026-09-30, `v0.2.0` before it; v0.1.0 was never released) |
 
-## Fixes from Justin's 2026-12-02 live test (2026-12-03; uncommitted, unreleased, version still 0.6.0)
+## v0.7.0: fixes from Justin's 2026-12-02 live test (released 2026-12-03; not yet installed)
 
 Nine reported problems, all in the working tree; `npm test` 318 pass. Live check through the
 built server: stl November "warranty" search now 34 s and 32 s wall clock per call (was about
@@ -69,7 +70,9 @@ built server: stl November "warranty" search now 34 s and 32 s wall clock per ca
   `aggregate_score` 0; graded calls average 0.463. Left unchanged at Justin's instruction;
   candidate fix: treat `qa_score` as blank when `qa_scored_items` is 0.
 
-Next: Justin reviews, then commit, bump to 0.6.1 or 0.7.0, pack, release, install.
+Released: tag `v0.7.0`, GitHub Release with `dist/hbsg-netic-0.7.0.mcpb` (pack OK, 16
+tools, 318 tests). Pack again used a Python `unzip` stand-in on PATH. Next: install it in
+Claude Desktop and rerun the six test questions; `package-lock.json` is now in step (0.7.0).
 
 ## v0.6.0 (released 2026-12-02; not yet installed)
 
