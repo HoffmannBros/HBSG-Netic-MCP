@@ -3,9 +3,8 @@
 Handoff state for HBSG-Netic-MCP.
 
 **Last updated:** 2026-12-02 (v0.6.0 built on `feat/v0.6.0-spec-1.4` from the spec v1.4.0 plan,
-not pushed or merged to `main`. All five work items merged; gate 297 pass; pack passes; smoke
-passes on nash, blue, ferg; **stl fails one check**: a month of inbound call transcripts takes
-over the client's 60 s. See "v0.6.0" below.)
+not pushed or merged to `main`. W1-A to W2-C plus W2-D (time budget) merged; gate 303 pass;
+pack passes; smoke OK on all four tenants. See "v0.6.0" below.)
 
 ## Goal
 
@@ -56,16 +55,18 @@ W2-A, W2-B, W2-C by sub-sessions; W3 by the parent).
 - `netic_get_sms_consent` (the one path outside `/api/public/metrics/`). Full walk: nash 7,323
   rows in 4.2 s, blue 8,239 in 4.8 s, stl 20.8 s through the tool.
 - Vendor spec v1.4.0, spec keys, probe checks: no new drift on all four tenants.
-- Verified: `npm test` 297 pass; `npm run pack` passes (`dist/hbsg-netic-0.6.0.mcpb`, 16
+- W2-D (added after hand-back, Justin's call): transcript walks run 8 pages in flight (no 429s
+  live on stl at 8) under a 40 s budget with a 48 s hard stop, and return a partial result cut
+  to whole days with `continueWith` when it runs out. stl November is 14,716 calls (148 pages),
+  so a stl month always takes several calls (about a week each).
+- Verified: `npm test` 303 pass; `npm run pack` passes (`dist/hbsg-netic-0.6.0.mcpb`, 16
   tools); smoke OK on nash, blue, ferg with the transcript folder pointed at an empty temp dir.
-  One month of inbound transcripts: nash 19.1 s, blue 31.8 s, ferg 5.7 s.
+  One month of inbound transcripts: nash 15.4 s, blue 30.3 s, ferg 4.9 s; stl stops at 47.4 s
+  with a partial result for 11-02 to 11-08 (3,449 of 15,303 calls) and a continue point.
 
 Open:
 
-- **stl month of transcripts times out.** stl has about 3,000 calls a week (13 s per week of
-  transcripts), so a month is about 130 pages and over 60 s at 4 in flight. Needs a decision:
-  higher concurrency (8 untested for 429s), a time budget that returns a partial result with a
-  resume hint, steering big ranges to `summaries_only`, or some mix.
+- `netic_export include_transcripts` has no time budget, so a big stl month can still hit 60 s.
 - `csv_path` means "use this CSV" in the transcript tools but "fallback only" in
   `netic_export`; make export match.
 - `pack.sh` needs `unzip`, which this machine lacks; pack ran with a temporary Python stand-in
@@ -109,8 +110,7 @@ Left for later:
 
 ## Next actions, in order
 
-0. Decide the stl month-of-transcripts timeout fix (v0.6.0 open items), rerun smoke on stl,
-   then push `feat/v0.6.0-spec-1.4`, merge to `main`, tag, and release on Justin's go-ahead.
+0. Push `feat/v0.6.0-spec-1.4`, merge to `main`, tag, and release on Justin's go-ahead.
 0b. Install `dist/hbsg-netic-0.5.0.mcpb` in Claude Desktop over v0.4.0 and try: "average
    outbound QA score by CSR for NASH last week, and which scorecard items score lowest?"
 1. Try v0.4.0 in Claude Desktop: "classify last week's NASH escalations by what the caller

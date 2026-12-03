@@ -112,6 +112,10 @@ v1.4.0). One bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by es
   (newest `drilldown_export*.csv` in `NETIC_TRANSCRIPT_DIR`) is a fallback only: read when
   `csv_path` is passed or no row in the range has an API transcript. A month of one tenant is
   over a million tokens, so the tools search and batch server-side; never return them all.
+  Transcript walks run 8 pages in flight under a 40 s budget (48 s hard stop;
+  `NETIC_TRANSCRIPT_BUDGET_MS` for tests): past it they return a partial result cut to whole
+  days with `continueWith`. A stl month is about 148 pages (live 2026-12-02), so it always
+  spans several calls. `netic_export include_transcripts` has no budget.
 - Tool results must carry their rows in `structuredContent`: when it is present, Claude's
   client shows the model only that, not the text. The same goes for anything the model must
   act on: `availableColumns`, `warnings` (unknown `fields`, `where`, `group_by`, or `value`
