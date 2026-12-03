@@ -263,18 +263,111 @@ describe("summaries_only", () => {
 });
 
 describe("a month of transcripts", () => {
-  it("walks 36 pages with at most 4 requests in flight", async () => {
+  it("walks 36 pages with up to 8 requests in flight", async () => {
     seen.length = 0;
     fake.resetInFlight();
     const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "duct", ...MONTH } });
     expect(result.isError, textOf(result)).toBeFalsy();
     const pages = interactionRequests().map((r) => Number(r.url.searchParams.get("page")));
     expect(pages.sort((a, b) => a - b)).toEqual(Array.from({ length: 36 }, (_, i) => i + 1));
-    expect(fake.maxInFlight).toBeLessThanOrEqual(4);
-    expect(fake.maxInFlight).toBeGreaterThan(1);
-    const s = result.structuredContent as { matched: number; searched: number; totalRecords: number };
+    expect(fake.maxInFlight).toBeLessThanOrEqual(8);
+    expect(fake.maxInFlight).toBeGreaterThan(4);
+    const s = result.structuredContent as { matched: number; searched: number; totalRecords: number; timedOut: boolean };
+    expect(s.timedOut).toBe(false);
     expect(s.searched).toBe(3600);
     expect(s.matched).toBe(360);
     expect(s.totalRecords).toBe(3600);
+  });
+});
+
+/** 10 days of 1,000 calls each, oldest first: 100 transcript pages of 80 ms each, far past a 600 ms budget. */
+const SLOW = { start: "2026-08-01", end: "2026-08-10" };
+const SLOW_ROWS: FakeRow[] = Array.from({ length: 10_000 }, (_, i) => ({
+  id: `s${i}`,
+  tenant: "Hoffmann STL",
+  date: `08/${String(1 + Math.floor(i / 1000)).padStart(2, "0")}/2026 ${String(8 + Math.floor((i % 1000) / 100)).padStart(2, "0")}:00`,
+  phoneNumber: "+15555550100",
+  category: "Handled",
+  transcript: `Agent: Hello.\nUser: ${i % 10 === 0 ? "duct cleaning please" : "a question"}`,
+}));
+
+describe("time budget", () => {
+  let slow: ServerUnderTest;
+
+  beforeAll(async () => {
+    fake.route(async (url) => {
+      if (!url.pathname.endsWith("/interactions") || url.searchParams.get("createdOnOrAfter") !== SLOW.start) return undefined;
+      await sleep(80);
+      return { rows: SLOW_ROWS };
+    });
+    slow = await startServerAgainst(
+      fake,
+      { NETIC_TENANTS: "stl", NETIC_TENANT_STL_TOKEN: "fake-stl-token", NETIC_TRANSCRIPT_DIR: emptyDir, NETIC_OUTPUT_DIR: outDir, NETIC_TRANSCRIPT_BUDGET_MS: "600" },
+      "tools-transcripts-budget-test",
+    );
+  });
+
+  afterAll(async () => {
+    await slow?.close();
+  });
+
+  interface PartialResult {
+    timedOut: boolean;
+    read: number;
+    coveredThrough: string | null;
+    continueWith: { start: string; end: string } | null;
+    totalRecords: number;
+    warnings: string[];
+    notes: string[];
+  }
+  const day = (n: number) => `2026-08-${String(n).padStart(2, "0")}`;
+
+  it("returns a successful partial search over whole days, with a warning and how to continue", async () => {
+    seen.length = 0;
+    fake.resetInFlight();
+    const t0 = Date.now();
+    const result = await slow.client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "duct", ...SLOW } });
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const s = result.structuredContent as PartialResult & { matched: number; searched: number };
+    expect(s.timedOut).toBe(true);
+    expect(s.totalRecords).toBe(10_000);
+    // Cut back to whole days of 1,000 calls.
+    expect(s.read).toBeGreaterThan(0);
+    expect(s.read).toBeLessThan(10_000);
+    expect(s.read % 1000).toBe(0);
+    const days = s.read / 1000;
+    expect(s.coveredThrough).toBe(day(days));
+    expect(s.continueWith).toEqual({ start: day(days + 1), end: SLOW.end });
+    expect(s.searched).toBe(s.read);
+    expect(s.matched).toBe(s.read / 10);
+    expect(s.warnings[0]).toBe(`Time budget reached: read ${s.read} of 10000 call(s) in 2026-08-01 to 2026-08-10; counts and results cover 2026-08-01 to ${day(days)} only.`);
+    const note = s.notes.find((n) => n.startsWith("range not finished"));
+    expect(note).toContain(`call again with start=${day(days + 1)} and end=2026-08-10`);
+    expect(note).toContain("summaries_only=true");
+    const text = textOf(result);
+    expect(text).toMatch(/^Partial result: the time budget ran out after \d+ s, so this covers 2026-08-01 to 2026-08-\d\d \(\d+ of 10000 call\(s\) in 2026-08-01 to 2026-08-10\), not the whole range\./);
+    expect(text).toMatch(/call\(s\) with a transcript read so far match "duct"/);
+    expect(text).toMatch(/hasMore: true/);
+    // Pages requested are contiguous from 1, at most 8 at once, and far short of 100.
+    const pages = interactionRequests()
+      .map((r) => Number(r.url.searchParams.get("page")))
+      .sort((a, b) => a - b);
+    expect(pages).toEqual(Array.from({ length: pages.length }, (_, i) => i + 1));
+    expect(pages.length).toBeLessThan(100);
+    expect(fake.maxInFlight).toBeLessThanOrEqual(8);
+  });
+
+  it("returns a partial batch from netic_get_call_transcripts with the same kind of continue point", async () => {
+    const result = await slow.client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", ...SLOW, limit: 5 } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const s = result.structuredContent as PartialResult & { selected: number; returned: number; next_offset: number | null };
+    expect(s.timedOut).toBe(true);
+    expect(s.selected).toBe(s.read);
+    expect(s.returned).toBe(5);
+    expect(s.next_offset).toBe(5);
+    expect(s.continueWith?.start).toBe(day(s.read / 1000 + 1));
+    expect(s.warnings[0]).toMatch(/^Time budget reached/);
+    expect(textOf(result)).toMatch(/^Partial result/);
   });
 });

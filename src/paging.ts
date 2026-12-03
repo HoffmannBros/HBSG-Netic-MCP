@@ -17,6 +17,18 @@ export interface WalkOptions {
    * still emitted in page order.
    */
   concurrency?: number | undefined;
+  /**
+   * Time budget, as epoch ms. Once it passes, no new page is issued; pages
+   * already in flight are still taken, in order, and the walk ends with
+   * `timedOut` and `hasMore`. Rows stay contiguous from page 1.
+   */
+  deadline?: number | undefined;
+  /**
+   * Epoch ms after which pages still in flight are abandoned too: the walk
+   * keeps the pages before the first one that has not arrived and drops it
+   * and every later page. Bounds a slow page issued just before `deadline`.
+   */
+  hardDeadline?: number | undefined;
 }
 
 /** Default in-flight page requests for small pages (live 2026-12-02: 4 and 6 in parallel on nash, no 429). */
@@ -47,6 +59,10 @@ export interface WalkResult {
   hasMore: boolean;
   /** Envelope fields beside data and pagination (utilization: timeZone, snapshotAt), from the first page. */
   extras: Record<string, unknown>;
+  /** True when `deadline` or `hardDeadline` ended the walk before the API's last page; `hasMore` is then true. */
+  timedOut: boolean;
+  /** With `timedOut`: the first page not taken, to resume from. Rows cover pages 1 to nextPage - 1. */
+  nextPage?: number | undefined;
 }
 
 function envelopeExtras(env: Envelope): Record<string, unknown> {
@@ -54,7 +70,7 @@ function envelopeExtras(env: Envelope): Record<string, unknown> {
 }
 
 function emptyWalk(): WalkResult {
-  return { rows: [], matched: 0, scanned: 0, totalRecords: 0, pages: 0, hasMore: false, extras: {} };
+  return { rows: [], matched: 0, scanned: 0, totalRecords: 0, pages: 0, hasMore: false, extras: {}, timedOut: false };
 }
 
 /**
@@ -73,7 +89,10 @@ export async function walkPages(client: NeticClient, path: string, params: Query
  * totalPages, then up to `concurrency` pages are in flight at once. Pages are
  * consumed strictly in order, so rows, hasMore, scanned, and totalRecords
  * match a sequential walk; a failed page throws after the pages before it.
- * New pages stop being issued once maxRows matching rows are certain.
+ * New pages stop being issued once maxRows matching rows are certain, or
+ * once `deadline` passes; the pages already issued (always pages 2 to
+ * next - 1, so no gaps) are then taken in order and the walk ends with
+ * timedOut. Past `hardDeadline`, a page not yet arrived ends the walk there.
  */
 async function walkInto(client: NeticClient, path: string, params: QueryParams, opts: WalkOptions, out: WalkResult): Promise<void> {
   const pageSize = effectivePageSize(path, params, opts.pageSize);
@@ -108,7 +127,32 @@ async function walkInto(client: NeticClient, path: string, params: QueryParams, 
     return true;
   };
 
-  const first = await fetchPage(1);
+  const expired = () => opts.deadline !== undefined && Date.now() >= opts.deadline;
+  const stop = (page: number) => {
+    out.timedOut = true;
+    out.hasMore = true;
+    out.nextPage = page;
+  };
+  /** The page, or undefined when hardDeadline passes before it arrives. */
+  const arrive = async (req: Promise<Envelope>): Promise<Envelope | undefined> => {
+    if (opts.hardDeadline === undefined) return req;
+    const wait = opts.hardDeadline - Date.now();
+    if (wait <= 0) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), wait);
+    });
+    try {
+      return await Promise.race([req, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const firstReq = fetchPage(1);
+  firstReq.catch(() => {});
+  const first = await arrive(firstReq);
+  if (!first) return stop(1);
   if (!(await consume(first, 1))) return;
 
   // Pages issued ahead of time: only up to totalPages from page 1. Past that
@@ -127,7 +171,7 @@ async function walkInto(client: NeticClient, path: string, params: QueryParams, 
     return n;
   };
   const topUp = () => {
-    while (inflight.size < concurrency && next <= lastAhead && certain() < opts.maxRows) {
+    while (inflight.size < concurrency && next <= lastAhead && certain() < opts.maxRows && !expired()) {
       const req = fetchPage(next);
       // Abandoned when the walk ends early or an earlier page fails; never unhandled.
       req.catch(() => {});
@@ -142,10 +186,14 @@ async function walkInto(client: NeticClient, path: string, params: QueryParams, 
     if (req) {
       inflight.delete(page);
     } else {
+      if (expired()) return stop(page);
       req = fetchPage(page);
+      req.catch(() => {});
       next = Math.max(next, page + 1);
     }
-    if (!(await consume(await req, page))) return;
+    const env = await arrive(req);
+    if (!env) return stop(page);
+    if (!(await consume(env, page))) return;
   }
 }
 
@@ -161,12 +209,18 @@ export async function singlePage(client: NeticClient, path: string, params: Quer
     pages: 1,
     hasMore: env.pagination.hasMore === true,
     extras: envelopeExtras(env),
+    timedOut: false,
   };
 }
 
 export interface RangeWalkResult extends WalkResult {
   /**
-   * Date windows walked to the end (or to `maxRows`). A window split after a
+   * With `timedOut`: where to resume, the window being walked (or next to be
+   * walked) and its first page not taken.
+   */
+  resumeAt?: { start: string; end: string; page: number } | undefined;
+  /**
+   * Date windows walked to the end (or to `maxRows`, or partly, to the deadline). A window split after a
    * server error is not counted itself; its halves are. `scanned`, `pages`, and
    * `totalRecords` cover these windows only, never a failed attempt.
    */
@@ -260,6 +314,12 @@ export async function walkRange(
   const queue = [...planned];
   while (queue.length > 0) {
     const w = queue.shift()!;
+    if (total.chunks > 0 && opts.deadline !== undefined && Date.now() >= opts.deadline) {
+      total.timedOut = true;
+      total.hasMore = true;
+      total.resumeAt = { start: w.start, end: w.end, page: 1 };
+      break;
+    }
     const r = emptyWalk();
     attemptKeys = [];
     attemptDuplicates = 0;
@@ -302,6 +362,12 @@ export async function walkRange(
     total.scanned += r.scanned;
     total.totalRecords += r.totalRecords;
     total.pages += r.pages;
+    if (r.timedOut) {
+      total.timedOut = true;
+      total.hasMore = true;
+      total.resumeAt = { start: w.start, end: w.end, page: r.nextPage ?? 1 };
+      break;
+    }
     if (r.hasMore || (total.matched >= opts.maxRows && queue.length > 0)) {
       total.hasMore = true;
       break;
