@@ -25,6 +25,7 @@ const EXPECTED_TOOLS = [
   "netic_count",
   "netic_export",
   "netic_api_call",
+  "netic_get_sms_consent",
 ];
 
 type ToolResult = Awaited<ReturnType<Client["callTool"]>>;
@@ -60,7 +61,7 @@ describe("built server over stdio", () => {
     await bare?.close();
   });
 
-  it("exposes exactly the fifteen Netic tools, all read-only", async () => {
+  it("exposes exactly the sixteen Netic tools, all read-only", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([...EXPECTED_TOOLS].sort());
     for (const tool of tools) {

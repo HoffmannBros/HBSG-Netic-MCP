@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { createContext } from "./context.js";
 import { withSchemaCompat } from "./schema-compat.js";
 import { registerAggregateTools } from "./tools/aggregate.js";
+import { registerConsentTools } from "./tools/consent.js";
 import { registerExportTools } from "./tools/export.js";
 import { registerLeadTools } from "./tools/leads.js";
 import { registerRawTools } from "./tools/raw.js";
@@ -33,6 +34,7 @@ export function buildServer(env: NodeJS.ProcessEnv = process.env): McpServer {
   registerTranscriptTools(server, ctx);
   registerExportTools(server, ctx);
   registerRawTools(server, ctx);
+  registerConsentTools(server, ctx);
   for (const warning of ctx.config.warnings) console.error(`[hbsg-netic] ${warning}`);
   if (ctx.tenantNames().length === 0) {
     console.error("[hbsg-netic] No tenants are configured; tools will return a configuration error until one is.");
