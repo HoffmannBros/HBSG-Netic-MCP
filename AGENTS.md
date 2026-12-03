@@ -93,7 +93,12 @@ v1.4.0). One bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by es
   at 1000 (400 with `maxPageSize` above); `pageCapFor` clamps walkers. Pages of 1000 or fewer
   rows are fetched 4 at a time (no 429s at 6, live 2026-12-02). Call summaries exist only from
   about 2026-11-18. `activitySince` needs a text modality and a creation window of at most 45
-  days. Text rows carry `textStatus`, `stoppedReason`, and `last*At` columns.
+  days. Text rows carry `textStatus`, `stoppedReason`, and `last*At` columns; `RowScan` adds
+  `handoffTeamReplied` (Netic leaves `transferAnswered` and the post-transfer fields blank on
+  texts). Google LSA message leads and web-form leads are text interactions with no SMS, so
+  `texts/messages` has no customer rows for them; a few text rows say `modality` "Call"
+  (Netic's value, warned about, not remapped). `modality=text` is our alias for
+  `inbound_text`.
 - `texts/messages` takes `sentAtOrAfter`/`sentBefore` as ISO timestamps with an offset,
   half-open, and returns CSV unless `format=json` (the client forces it). Tools turn local days
   into that window with `dayWindow(tenantTimeZone)`; it is never split by days.
@@ -112,10 +117,13 @@ v1.4.0). One bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by es
   (newest `drilldown_export*.csv` in `NETIC_TRANSCRIPT_DIR`) is a fallback only: read when
   `csv_path` is passed or no row in the range has an API transcript. A month of one tenant is
   over a million tokens, so the tools search and batch server-side; never return them all.
-  Transcript walks run 8 pages in flight under a 40 s budget (48 s hard stop;
-  `NETIC_TRANSCRIPT_BUDGET_MS` for tests): past it they return a partial result cut to whole
-  days with `continueWith`. A stl month is about 148 pages (live 2026-12-02), so it always
-  spans several calls. `netic_export include_transcripts` has no budget.
+  Transcript walks run 8 pages in flight under a 30 s budget (36 s hard stop, about 35 s wall
+  clock live; 40/48 s ran 52 s wall clock against the client's 60 s;
+  `NETIC_TRANSCRIPT_BUDGET_MS` overrides): past it they return a partial result cut to whole
+  days with `continueWith`, which on search carries a `continue_token` holding the running
+  counts (`src/continuation.ts`). A stl month is about 148 pages, so it spans 3 to 4 calls.
+  `netic_export include_transcripts` has no budget. `netic_get_call_transcripts` caps
+  `max_total_chars` at 80k (text and structuredContent both carry the transcripts).
 - Tool results must carry their rows in `structuredContent`: when it is present, Claude's
   client shows the model only that, not the text. The same goes for anything the model must
   act on: `availableColumns`, `warnings` (unknown `fields`, `where`, `group_by`, or `value`
@@ -126,7 +134,9 @@ v1.4.0). One bearer JWT per tenant. TypeScript, Node, MCP SDK 1.x, bundled by es
 - Outbound `analysis` is a JSON string holding Netic's QA scorecard for the CSR's call (filled
   since 2026-11; blank on many rows). `RowScan` adds flat `qa_*` columns to every outbound
   row before filtering and transcript stripping. `outbound_scorecard_items` is derived like
-  `scheduler_leads`: count and export only, not in `REPORTS`.
+  `scheduler_leads`: count and export only, not in `REPORTS`. Netic stamps `aggregate_score` 0
+  on a scorecard whose items are all N/A (nash 11/23 to 11/29: 83 of 139), so `qa_score` 0
+  with `qa_scored_items` 0 means "not graded"; we pass it through unchanged.
 - Scheduler bookings can take ~15 s and then 500 on a cold call; the client retries that one
   endpoint's 500s. Long ranges are fine everywhere; latency, not a limit, is the cost.
 

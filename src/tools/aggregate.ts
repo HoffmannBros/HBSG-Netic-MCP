@@ -4,9 +4,9 @@ import { GroupAverager, GroupCounter, GroupSummer } from "../aggregate.js";
 import { NeticRequestError, type Row } from "../client.js";
 import type { AppContext } from "../context.js";
 import { REPORT_INFO, UTILIZATION_SUM_FIELDS } from "../endpoints.js";
-import { footer, markdownTable, textResult } from "../format.js";
+import { footer, markdownTable, textResult, warningLines } from "../format.js";
 import { rangeNotes, walkRange } from "../paging.js";
-import { BLANK, RowScan, columnWarnings, type ColumnSource } from "../rows.js";
+import { BLANK, RowScan, columnWarnings, modalityWarning, type ColumnSource } from "../rows.js";
 import { NO_SHIFTS, utilizationNotes } from "../utilization.js";
 import { LEADS_LABEL, LEADS_REPORT, checkContactsArg, collectLeads, repeatWindowArg, type FollowUpInfo } from "./leads.js";
 import { SCORECARD_LABEL, SCORECARD_REPORT, walkScorecardItems } from "./scorecard.js";
@@ -17,6 +17,7 @@ import {
   guarded,
   countReportArg,
   modalityArg,
+  withModality,
   reportRequest,
   snapshotDateArg,
   snapshotTimeArg,
@@ -75,7 +76,8 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
       },
       annotations: READ_ONLY,
     },
-    guarded(async (args) => {
+    guarded(async (input) => {
+      const args = withModality(input);
       if (args.aggregate === "sum" && args.report !== "utilization") {
         throw new NeticRequestError("aggregate=sum applies only to report=utilization. Use aggregate=count for other reports.");
       }
@@ -99,6 +101,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
       let followUp: FollowUpInfo | undefined;
       let source: ColumnSource;
       let range: string | undefined;
+      let mismatched = 0;
       if (args.report === LEADS_REPORT) {
         const leads = await collectLeads(client, args);
         sink(leads.rows);
@@ -121,7 +124,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
         const info = REPORT_INFO[args.report];
         const before = client.requestCount;
         const req = await reportRequest(client, args.report, args);
-        const scan = new RowScan(args.report, { where: args.where, watch: [...args.group_by, args.value] });
+        const scan = new RowScan(args.report, { where: args.where, watch: [...args.group_by, args.value], modality: args.report === "interactions" ? args.modality : undefined });
         range = req.range;
         const walked = await walkRange(client, args.report, req.params, req.walkStart, req.walkEnd, {
           pageSize: 5000,
@@ -136,8 +139,9 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
         notes = args.report === "utilization" ? utilizationNotes(result.extras) : [];
         notes.push(...rangeNotes(walked, info.maxRangeDays));
         source = scan;
+        mismatched = scan.modalityMismatches;
       }
-      const warnings = columnWarnings(source, { where: args.where, groupBy: args.group_by, value: args.value });
+      const warnings = [...columnWarnings(source, { where: args.where, groupBy: args.group_by, value: args.value }), ...modalityWarning(mismatched, args.modality)];
       const footerText = (total: number) =>
         footer({
           tenant: client.tenant,
@@ -171,7 +175,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
         const lines = [
           `Utilization totals for tenant ${client.tenant}: ${summer.total} row(s) summed into ${groups.length} group(s)${shown.length < groups.length ? `, top ${shown.length} by job hours shown` : ""}. percentBooked = jobHours / availableHours from the sums.`,
           markdownTable(tableRows, [...args.group_by, "rows", ...UTILIZATION_SUM_FIELDS, "percentBooked"]),
-          ...warnings.map((w) => `Warning: ${w}`),
+          ...warningLines(warnings),
           footerText(summer.total),
         ];
         return textResult(lines.join("\n\n"), {
@@ -196,7 +200,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
         const lines = [
           `Average of ${value} over ${overall.n} of ${averager.total} ${label} for tenant ${client.tenant}${args.modality ? ` (modality ${args.modality})` : ""}: ${overall.avg ?? "none"}, in ${groups.length} group(s)${shown.length < groups.length ? `, top ${shown.length} by rows shown` : ""}. ${averager.skipped} row(s) skipped (blank or not a number). avg, min, and max are rounded to 3 decimals; n is the values averaged.`,
           markdownTable(tableRows, [...args.group_by, "rows", "n", "avg", "min", "max"]),
-          ...warnings.map((w) => `Warning: ${w}`),
+          ...warningLines(warnings),
           footerText(averager.total),
         ];
         return textResult(lines.join("\n\n"), {
@@ -226,7 +230,7 @@ export function registerAggregateTools(server: McpServer, ctx: AppContext): void
       const lines = [
         `${counter.total} ${label} for tenant ${client.tenant}${args.modality ? ` (modality ${args.modality})` : ""}, in ${groups.length} group(s)${shown.length < groups.length ? `, top ${shown.length} shown` : ""}.`,
         markdownTable(tableRows, [...args.group_by, "count", "share"]),
-        ...warnings.map((w) => `Warning: ${w}`),
+        ...warningLines(warnings),
         footerText(counter.total),
       ];
       return textResult(lines.join("\n\n"), {

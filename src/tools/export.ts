@@ -4,7 +4,7 @@ import { RowSpool, sanitizeFilename } from "../csv.js";
 import { NeticRequestError, type NeticClient, type Row } from "../client.js";
 import type { AppContext } from "../context.js";
 import { REPORT_INFO, TRANSCRIPT_COLUMNS } from "../endpoints.js";
-import { footer, formatBytes, markdownTable, textResult } from "../format.js";
+import { footer, formatBytes, markdownTable, textResult, warningLines } from "../format.js";
 import { rangeNotes, walkRange } from "../paging.js";
 import { RowScan, columnWarnings, dropColumns, project, type ColumnSource } from "../rows.js";
 import { utilizationNotes } from "../utilization.js";
@@ -20,6 +20,7 @@ import {
   filenameArg,
   guarded,
   modalityArg,
+  withModality,
   countReportArg,
   outputDirArg,
   reportRequest,
@@ -72,7 +73,8 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
       },
       annotations: READ_ONLY,
     },
-    guarded(async (args) => {
+    guarded(async (input) => {
+      const args = withModality(input);
       const client = ctx.clientFor(args.tenant);
       const dir = resolveOutputDir(ctx, args.output_dir);
       const spool = await RowSpool.create({ dir, initialColumns: args.fields ?? [] });
@@ -163,7 +165,7 @@ export function registerExportTools(server: McpServer, ctx: AppContext): void {
       const text = [
         `Wrote ${out.rows} ${label} row(s) for tenant ${client.tenant} to ${out.path} (${formatBytes(out.bytes)}).`,
         `Columns (${out.columns.length}): ${out.columns.join(", ")}`,
-        ...warnings.map((w) => `Warning: ${w}`),
+        ...warningLines(warnings),
         out.rows > 0 ? `Preview:\n\n${markdownTable(preview, previewColumns, 80)}` : "",
         footer({
           tenant: client.tenant,

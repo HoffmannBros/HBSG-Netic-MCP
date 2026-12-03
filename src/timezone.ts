@@ -119,3 +119,31 @@ export function dayWindow(timeZone: string, start: string, end: string): { sentA
   if (!isTimeZone(timeZone)) throw new DateError(`"${timeZone}" is not an IANA time zone.`);
   return { sentAtOrAfter: localMidnight(timeZone, start), sentBefore: localMidnight(timeZone, addDays(end, 1)) };
 }
+
+/** A UTC instant string such as 2026-12-01T16:48:58.590Z or +00:00 (not a date, not a local time with another offset). */
+const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|\+00:00)$/;
+
+/**
+ * The same instant as local wall time in `timeZone` with its offset, e.g.
+ * 2026-12-01T16:48:58.590Z in America/Denver is 2026-12-01T09:48:58.590-07:00.
+ * Anything that is not a UTC instant string comes back unchanged.
+ */
+export function toLocalInstant(value: unknown, timeZone: string): unknown {
+  if (typeof value !== "string" || !UTC_INSTANT.test(value)) return value;
+  const instant = Date.parse(value);
+  if (Number.isNaN(instant)) return value;
+  const offset = offsetMinutes(timeZone, instant);
+  const iso = new Date(instant + offset * 60_000).toISOString();
+  const frac = /\.(\d+)(Z|\+00:00)$/.exec(value);
+  const wall = frac ? iso.slice(0, 23) : iso.slice(0, 19);
+  return `${wall}${formatOffset(offset)}`;
+}
+
+/** Rewrite every top-level UTC instant in each row to tenant-local time (same instant, local offset). */
+export function localizeRows<T extends Record<string, unknown>>(rows: T[], timeZone: string): T[] {
+  return rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(row)) out[k] = toLocalInstant(v, timeZone);
+    return out as T;
+  });
+}

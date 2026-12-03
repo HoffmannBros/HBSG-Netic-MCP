@@ -24,7 +24,8 @@ export function registerConsentTools(server: McpServer, ctx: AppContext): void {
         "Each row also carries campaignEligible: true only when global is subscribed, promotional is opted_in, and fsmDoNotText is not true; promotional unknown is not consent. " +
         "Phones with no consent event are absent, so a phone that is not listed does not mean consented. " +
         "Look up one phone with phone_number (E.164, e.g. +15555550100) or a ServiceTitan customer with service_titan_customer_id. Without them it reads the whole ledger (a few thousand rows, a few seconds) and returns counts by globalSmsStatus, promotionalSmsStatus, and fsmDoNotText plus the campaignEligible count over every row; updated_since limits it to rows changed since an instant. " +
-        "Rows inline are capped by max_rows; the counts always cover every row read.",
+        "Counts include crossTab (rows per globalSmsStatus x promotionalSmsStatus x fsmDoNotText, each marked campaignEligible) and promotionalOptedInNotEligible (promotional opted_in but excluded, split by global opted_out and fsmDoNotText true). " +
+        "Rows inline are capped by max_rows; the counts always cover every row read. For aggregate questions pass counts_only=true (or max_rows=0) so no phone numbers come back.",
       inputSchema: {
         tenant: tenantArg(ctx),
         phone_number: z
@@ -43,10 +44,14 @@ export function registerConsentTools(server: McpServer, ctx: AppContext): void {
         max_rows: z
           .number()
           .int()
-          .min(1)
+          .min(0)
           .max(5000)
           .default(50)
-          .describe("Rows to return inline. Default 50. Counts cover every row read regardless."),
+          .describe("Rows to return inline. Default 50; 0 returns counts only, with no phone numbers or customer ids. Counts cover every row read regardless."),
+        counts_only: z
+          .boolean()
+          .default(false)
+          .describe("Return only the counts (same as max_rows=0): no rows, so no phone numbers or customer ids. Use it for aggregate questions."),
       },
       annotations: READ_ONLY,
     },
@@ -66,10 +71,11 @@ export function registerConsentTools(server: McpServer, ctx: AppContext): void {
       // Every page is read so the counts cover the whole ledger (live 2026-12-02: about 7 to 8 thousand rows, two pages, under 5 s).
       const walk = await walkCursor(client, SMS_CONSENT_PATH, params, { limit: 5000, maxRows: Infinity });
       const summary = summarizeConsent(walk.rows);
-      const maxRows = args.max_rows ?? 50;
+      const maxRows = args.counts_only ? 0 : (args.max_rows ?? 50);
       const rows = walk.rows.slice(0, maxRows).map(projectConsent);
       const hasMore = walk.rows.length > rows.length;
       const columns = [...CONSENT_COLUMNS];
+      const gap = summary.promotionalOptedInNotEligible;
 
       const notes = [ELIGIBLE_NOTE];
       if (lookup && walk.rows.length === 0) {
@@ -87,8 +93,13 @@ export function registerConsentTools(server: McpServer, ctx: AppContext): void {
       const text = [
         `SMS consent rows: ${summary.rows} (${scope}). campaignEligible: ${summary.campaignEligible}.`,
         `globalSmsStatus: ${fmt(summary.globalSmsStatus)}. promotionalSmsStatus: ${fmt(summary.promotionalSmsStatus)}. fsmDoNotText: ${fmt(summary.fsmDoNotText)}.`,
+        `Promotional opted_in but not campaignEligible: ${gap.rows} (global opted_out ${gap.globalOptedOut}, fsmDoNotText true ${gap.fsmDoNotText}; a row can have both).`,
         "",
-        markdownTable(rows, columns),
+        `Cross-tab (global / promotional / fsmDoNotText: rows):\n${summary.crossTab.map((c) => `- ${c.globalSmsStatus} / ${c.promotionalSmsStatus} / ${c.fsmDoNotText}: ${c.rows}${c.campaignEligible ? " (eligible)" : ""}`).join("\n")}`,
+        "",
+        maxRows === 0 ? "Counts only: no rows returned." : markdownTable(rows, columns),
+        "",
+        "Warnings: none.",
         "",
         footer({
           tenant: client.tenant,
@@ -99,7 +110,7 @@ export function registerConsentTools(server: McpServer, ctx: AppContext): void {
           returned: rows.length,
           totalRecords: summary.rows,
           hasMore,
-          moreHint: "Every row was counted; raise max_rows (up to 5000) to see more inline, or look up one phone_number.",
+          moreHint: maxRows === 0 ? "Counts only; every row was counted." : "Every row was counted; raise max_rows (up to 5000) to see more inline, or look up one phone_number.",
           apiCalls: walk.pages,
           notes,
         }),
@@ -120,6 +131,9 @@ export function registerConsentTools(server: McpServer, ctx: AppContext): void {
           fsmDoNotText: summary.fsmDoNotText,
         },
         campaignEligible: summary.campaignEligible,
+        promotionalOptedInNotEligible: gap,
+        crossTab: summary.crossTab,
+        countsOnly: maxRows === 0,
         warnings: [],
         notes,
       });

@@ -55,8 +55,8 @@ export const REPORT_INFO: Record<Report, ReportInfo> = {
     dateParams: CREATED_DATE_PARAMS,
     dateKind: "date",
     defaultColumns: [
+      // phoneNumber is opt-in (fields), to keep PII out of default results.
       "date",
-      "phoneNumber",
       "modality",
       "category",
       "reason",

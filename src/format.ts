@@ -47,6 +47,8 @@ export interface FooterInfo {
    * (text messages: a half-open timestamp window). Replaces the date range text.
    */
   range?: string | undefined;
+  /** Replaces the row-count text, for tools whose counts need their own words. */
+  rowsText?: string | undefined;
 }
 
 /**
@@ -54,13 +56,23 @@ export interface FooterInfo {
  * model knows whether it has every row or a sample.
  */
 export function footer(f: FooterInfo): string {
-  const rows = f.filtered
+  const rows = f.rowsText
+    ? f.rowsText
+    : f.filtered
     ? `${f.returned} matching row(s) from ${f.scanned ?? 0} scanned of ${f.totalRecords} in range`
     : `${f.returned} of ${f.totalRecords} row(s)`;
   const more = f.hasMore ? `hasMore: true${f.moreHint ? `. ${f.moreHint}` : ""}` : "hasMore: false";
   const notes = f.notes && f.notes.length > 0 ? ` · ${f.notes.join(" · ")}` : "";
   const range = f.range ?? `${f.start} to ${f.end} (both inclusive, tenant local time)`;
   return `---\ntenant ${f.tenant} · ${f.label} · ${range} · ${rows} · ${more} · ${f.apiCalls} API call(s)${notes}`;
+}
+
+/**
+ * Warning lines for the text result. Always at least one line, so "no
+ * warnings" reads differently from "warnings left out".
+ */
+export function warningLines(warnings: readonly string[]): string[] {
+  return warnings.length > 0 ? warnings.map((w) => `Warning: ${w}`) : ["Warnings: none."];
 }
 
 export function textResult(text: string, structured?: Record<string, unknown>): CallToolResult {

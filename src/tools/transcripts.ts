@@ -4,12 +4,13 @@ import { GroupCounter } from "../aggregate.js";
 import { NeticRequestError, type NeticClient, type QueryParams, type Row } from "../client.js";
 import { expandPathTokens } from "../config.js";
 import type { AppContext } from "../context.js";
-import { footer, textResult } from "../format.js";
+import { footer, textResult, warningLines } from "../format.js";
 import { neticTenantName } from "../leads.js";
 import { addDays } from "../dates.js";
 import type { Report } from "../endpoints.js";
 import { walkRange } from "../paging.js";
-import { RowScan, columnWarnings, project, type ColumnSource, type Where } from "../rows.js";
+import { RowScan, columnWarnings, modalityWarning, project, type ColumnSource, type Where } from "../rows.js";
+import { decodeToken, encodeToken, searchKey, type RunningTotal } from "../continuation.js";
 import {
   INBOUND_SPEAKERS,
   OUTBOUND_SPEAKERS,
@@ -40,6 +41,13 @@ const OUTBOUND_LABEL = "outbound CSR call transcripts";
 /** First local day with call summaries (live 2026-12-02: first summary 2026-11-18T06:36, none in October or 11-01 to 11-15). */
 export const SUMMARIES_SINCE = "2026-11-18";
 
+/**
+ * Most transcript characters in one netic_get_call_transcripts batch. The text
+ * and structuredContent both carry them, so 200000 asked gave about 123k
+ * characters and overflowed Claude's inline limit (live 2026-12-02).
+ */
+export const MAX_TOTAL_CHARS = 80_000;
+
 /** Call metadata shown beside a transcript or snippet. */
 export const CALL_COLUMNS = [
   "id",
@@ -54,6 +62,7 @@ export const CALL_COLUMNS = [
   "jobId",
   "callDurationTotal",
   "transferredTo",
+  "transferAnswered",
   "postTransferOutcome",
   "serviceTitanCallId",
 ] as const;
@@ -66,8 +75,11 @@ export const TEXT_COLUMNS = [
   "category",
   "reason",
   "subReason",
+  "modality",
+  "leadSource",
   "textStatus",
   "stoppedReason",
+  "handoffTeamReplied",
   "jobId",
   "lastActivityAt",
 ] as const;
@@ -126,6 +138,10 @@ export interface PartialRange {
   /** Calls read and kept (before any where filter): every call on start..coveredThrough. */
   read: number;
   totalRecords: number;
+  /** Rows fetched per second in this call (before the trim to whole days). */
+  callsPerSecond?: number | undefined;
+  /** About how many more tool calls of this budget would finish the range, at this call's speed. */
+  estimatedCallsLeft?: number | undefined;
   /** Last whole day read. Undefined when not even one whole day was read, or rows were not in date order. */
   coveredThrough?: string | undefined;
   /** The start date to pass to continue. Undefined when rows were not in date order. */
@@ -137,7 +153,7 @@ interface CallSet extends CallsWithTranscripts {
   label: string;
   speakers: SpeakerLabels;
   /** Columns of every scanned call, for unknown-column warnings. */
-  scan: ColumnSource;
+  scan: ColumnSource & { modalityMismatches?: number };
   /** Footer notes on where the text came from. */
   notes: string[];
   meta(row: Row): Row;
@@ -148,6 +164,10 @@ interface CallSet extends CallsWithTranscripts {
   partial?: PartialRange | undefined;
   /** "call" or "conversation", for notes. */
   noun: string;
+  /** The modality asked for (texts), for the mismatch warning. */
+  askedModality?: string | undefined;
+  /** summaries_only was asked for a range wholly before summaries exist, so transcripts were read instead. */
+  summariesFellBack?: boolean | undefined;
 }
 
 /**
@@ -205,13 +225,16 @@ export const TRANSCRIPT_PAGE_CONCURRENCY = 8;
 
 /**
  * Time budget for one tool call's walk: no new page after this, and nothing
- * waited for after 1.2 times this. Claude's client drops a tool call at 60 s
- * with no result, so a walk must return before then. NETIC_TRANSCRIPT_BUDGET_MS
- * overrides it (tests).
+ * waited for after HARD_STOP_GRACE_MS more. Claude's client drops a tool call
+ * at 60 s with no result. At 40 s plus 8 s, stl November searches reported 47
+ * to 48 s and took about 52 s wall clock (live 2026-12-02), too close to 60, so
+ * the default is 30 s plus 6 s: about 40 s wall clock on a slow day.
+ * NETIC_TRANSCRIPT_BUDGET_MS overrides it (tests, or a slower client).
  */
-const DEFAULT_BUDGET_MS = 40_000;
+export const DEFAULT_BUDGET_MS = 30_000;
+const HARD_STOP_GRACE_MS = 6_000;
 
-function budgetMs(): number {
+export function budgetMs(): number {
   const v = Number(process.env.NETIC_TRANSCRIPT_BUDGET_MS);
   return Number.isFinite(v) && v > 0 ? v : DEFAULT_BUDGET_MS;
 }
@@ -272,22 +295,37 @@ async function walkCalls(
     ...WALK,
     concurrency,
     deadline: started + budget,
-    hardDeadline: started + Math.round(budget * 1.2),
+    hardDeadline: started + budget + Math.min(Math.round(budget * 0.2), HARD_STOP_GRACE_MS),
   });
   let rows = walked.rows;
   let partial: PartialRange | undefined;
   if (walked.timedOut) {
+    const fetched = rows.length;
     const t = trimToWholeDays(rows);
     rows = t.rows;
+    const elapsed = (Date.now() - started) / 1000;
     partial = {
       read: rows.length,
       totalRecords: walked.totalRecords,
       coveredThrough: t.coveredThrough,
       resumeStart: t.resumeStart ?? (rows.length === 0 ? args.start : undefined),
-      seconds: Math.round((Date.now() - started) / 1000),
+      seconds: Math.round(elapsed),
+      callsPerSecond: elapsed > 0 ? Math.round((fetched / elapsed) * 10) / 10 : 0,
+      estimatedCallsLeft: estimateCallsLeft(walked.totalRecords - rows.length, fetched, elapsed, budget / 1000),
     };
   }
   return { rows: rows.filter(scan.filter), scanned: rows.length, totalRecords: walked.totalRecords, hasMore: walked.hasMore, partial };
+}
+
+/**
+ * Tool calls still needed for `remaining` rows at the speed this call read
+ * `fetched` rows in `elapsed` seconds, each call getting `budget` seconds.
+ * Undefined when nothing was read (no speed to go by).
+ */
+export function estimateCallsLeft(remaining: number, fetched: number, elapsed: number, budget: number): number | undefined {
+  if (remaining <= 0) return 0;
+  if (fetched <= 0 || elapsed <= 0) return undefined;
+  return Math.ceil(remaining / ((fetched / elapsed) * budget));
 }
 
 /** structuredContent fields for a walk: timedOut always; with it, what was covered and what to pass to continue. */
@@ -298,6 +336,8 @@ function partialFields(p: PartialRange | undefined, end: string): Record<string,
     read: p.read,
     coveredThrough: p.coveredThrough ?? null,
     continueWith: p.resumeStart ? { start: p.resumeStart, end } : null,
+    callsPerSecond: p.callsPerSecond ?? null,
+    estimatedCallsLeft: p.estimatedCallsLeft ?? null,
   };
 }
 
@@ -312,7 +352,11 @@ function coverage(p: PartialRange, start: string, noun: string): string {
 /** The warning and the note a partial walk adds to structuredContent. */
 export function partialMessages(p: PartialRange, start: string, end: string, noun: string): { warning: string; note: string; headline: string } {
   const covered = coverage(p, start, noun);
-  const headline = `Partial result: the time budget ran out after ${p.seconds} s, so this covers ${covered} (${p.read} of ${p.totalRecords} ${noun}(s) in ${start} to ${end}), not the whole range.`;
+  const pace =
+    p.estimatedCallsLeft !== undefined && p.estimatedCallsLeft > 0
+      ? ` At this call's pace (about ${p.callsPerSecond} ${noun}s/s), about ${p.estimatedCallsLeft} more call(s) would finish the range.`
+      : "";
+  const headline = `Partial result: the time budget ran out after ${p.seconds} s, so this covers ${covered} (${p.read} of ${p.totalRecords} ${noun}(s) in ${start} to ${end}), not the whole range.${pace}`;
   const warning = `Time budget reached: read ${p.read} of ${p.totalRecords} ${noun}(s) in ${start} to ${end}; counts and results cover ${covered} only.`;
   const resume =
     p.resumeStart && p.coveredThrough
@@ -373,7 +417,7 @@ async function collectCalls(ctx: AppContext, args: CollectArgs): Promise<CallSet
       idOf: (r) => [String(r.id ?? ""), String(r.service_titan_call_id ?? "")],
     };
   }
-  const scan = new RowScan("interactions", { where: args.where, watch: args.group_by });
+  const scan = new RowScan("interactions", { where: args.where, watch: args.group_by, modality: source === "text" ? (args.modality ?? "inbound_text") : "call" });
   const dates = { createdOnOrAfter: args.start, createdBefore: args.end };
   if (source === "text") {
     if (args.csv_path) throw new NeticRequestError("csv_path applies only to source=inbound calls; text transcripts come from the API.");
@@ -392,6 +436,7 @@ async function collectCalls(ctx: AppContext, args: CollectArgs): Promise<CallSet
       hasMore: walked.hasMore,
       apiCalls: client.requestCount - before,
       label: modality === "recapture_text" ? "recapture text conversation transcripts" : "inbound text conversation transcripts",
+      askedModality: modality,
       speakers: TEXT_SPEAKERS,
       scan,
       meta: (row) => project(row, [...TEXT_COLUMNS]),
@@ -408,6 +453,28 @@ async function collectCalls(ctx: AppContext, args: CollectArgs): Promise<CallSet
     heading: (r: Row) => `${r.date} · ${r.category} · ${r.reason} / ${r.subReason} · id ${r.id}`,
     idOf: (r: Row) => [String(r.id ?? ""), String(r.serviceTitanCallId ?? "")],
   };
+  if (args.summaries_only && args.end < SUMMARIES_SINCE) {
+    // No call in the range can have a summary: read transcripts instead of returning nothing.
+    const params: QueryParams = { modality: "call", ...dates, ...(args.csv_path ? {} : { include_transcript: "all" }) };
+    const walked = await walkCalls(client, "interactions", params, args, scan, started, args.csv_path ? undefined : TRANSCRIPT_PAGE_CONCURRENCY);
+    const joined = await withTranscripts(ctx, client, walked.rows, args.csv_path);
+    return {
+      ...common,
+      partial: walked.partial,
+      rows: joined.rows,
+      stats: joined.stats,
+      notes: [
+        `summaries_only was ignored: Netic call summaries start ${SUMMARIES_SINCE} and this range ends ${args.end}, so these are full transcripts`,
+        ...joinNotes(joined.stats),
+      ],
+      totalRecords: walked.totalRecords,
+      scanned: walked.scanned,
+      hasMore: walked.hasMore,
+      apiCalls: client.requestCount - before,
+      label: LABEL,
+      summariesFellBack: true,
+    };
+  }
   if (args.summaries_only) {
     if (args.csv_path) throw new NeticRequestError("csv_path does not apply with summaries_only; summaries come from the API.");
     const walked = await walkCalls(client, "interactions", { modality: "call", ...dates, include_summary: "true" }, args, scan, started);
@@ -452,6 +519,8 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         "source=inbound (default) searches calls to the Netic AI agent (speaker agent = the AI, user = the caller, team = the team's leg after a live transfer); group_by takes interaction columns such as category or reason. " +
         "source=text searches text conversations with the Netic AI (modality inbound_text or recapture_text; speaker team = Human agent turns); group_by takes interaction columns such as category or textStatus. " +
         "source=outbound searches human CSR calls placed from ServiceTitan, straight from the API (speaker agent = the CSR, shown as CXR; user = the customer); group_by defaults to agent_name and takes outbound columns including the qa_* scorecard columns, e.g. [\"agent_name\",\"qa_is_flagged\"]. " +
+        "speaker matters for counts: for what callers or customers asked about or said (e.g. \"callers asking about warranty\"), use speaker=user. With speaker=any (default) the AI agent's own scripted lines match too; e.g. its membership pitch mentions the manufacturer warranty on many calls where the caller never raised it. " +
+        "matched counts every matching call; results lists up to max_results of them. A long range can stop at the time budget (about 30 s): the result is then partial, and continueWith gives the next start plus a token; pass it back as continue_token and the result's runningTotal adds up matched, searched, and the group counts across calls, with estimatedCallsLeft. " +
         "The footer says where transcripts came from and how many calls had none; warnings name any where or group_by column no call has. Dates are YYYY-MM-DD, both inclusive, tenant local time. Transcripts contain customer names, phones, and addresses.",
       inputSchema: {
         tenant: tenantArg(ctx),
@@ -468,7 +537,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
           .enum(["any", "agent", "user", "team"])
           .default("any")
           .describe(
-            "Search only the customer's side (user: the caller or texter, or Customer on outbound), only the AI agent's (agent; the CSR, CXR, on outbound), only the human team's (team: an inbound call's leg after a live transfer, or Human agent turns in a text; not for outbound), or everything (any, default, including the post-transfer leg).",
+            "Search only the customer's side (user: the caller or texter, or Customer on outbound; use it for \"callers asking about X\" questions), only the AI agent's (agent; the CSR, CXR, on outbound), only the human team's (team: an inbound call's leg after a live transfer, or Human agent turns in a text; not for outbound), or everything (any, default, including the post-transfer leg and the AI's scripted lines).",
           ),
         where: whereArg,
         group_by: z
@@ -483,14 +552,36 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         snippets_per_call: z.number().int().min(1).max(5).default(2).describe("Snippets per call. Default 2."),
         snippet_chars: z.number().int().min(40).max(600).default(160).describe("Approximate snippet width in characters. Default 160."),
         csv_path: csvPathArg.describe("source=inbound only. " + (csvPathArg.description ?? "")),
+        continue_token: z
+          .string()
+          .optional()
+          .describe(
+            "From a partial result's continueWith.token: carries the counts so far, so this result's runningTotal covers the whole range read across calls. Pass it with continueWith.start and the same other arguments.",
+          ),
       },
       annotations: READ_ONLY,
     },
     guarded(async (args) => {
+      const began = Date.now();
       if (args.speaker === "team" && args.source === "outbound") throw new NeticRequestError("speaker=team applies to source=inbound and text; on outbound the CSR is agent.");
-      const calls = await collectCalls(ctx, args);
-      const matcher = buildMatcher(args.query, { match: args.match, regex: args.regex });
       const groupBy = args.group_by ?? (args.source === "outbound" ? ["agent_name"] : ["category"]);
+      const key = searchKey({
+        tenant: args.tenant,
+        source: args.source,
+        query: args.query,
+        match: args.match,
+        regex: args.regex,
+        speaker: args.speaker,
+        where: args.where ?? null,
+        groupBy,
+        modality: args.modality ?? null,
+        agentIds: args.agent_ids?.map(String) ?? null,
+        end: args.end,
+        csv: args.csv_path ?? null,
+      });
+      const prior = args.continue_token ? decodeToken(args.continue_token, key, args.start) : undefined;
+      const matcher = buildMatcher(args.query, { match: args.match, regex: args.regex });
+      const calls = await collectCalls(ctx, args);
       const counter = new GroupCounter(groupBy);
       const results: Row[] = [];
       let searched = 0;
@@ -507,19 +598,47 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
       }
       const groups = counter.groups();
       const notes = [...calls.notes];
-      const warnings = columnWarnings(calls.scan, { where: args.where, groupBy });
+      const warnings = [...columnWarnings(calls.scan, { where: args.where, groupBy }), ...modalityWarning(calls.scan.modalityMismatches ?? 0, calls.askedModality)];
       const partial = calls.partial ? partialMessages(calls.partial, args.start, args.end, calls.noun) : undefined;
       if (partial) {
         warnings.unshift(partial.warning);
         notes.push(partial.note);
       }
+      const n = (v: number) => v.toLocaleString("en-US");
+      const noun = calls.noun;
+      // Running total across continued calls: this call's counts plus the token's.
+      let running: RunningTotal | undefined;
+      if (prior || calls.partial) {
+        const sum = new GroupCounter(groupBy);
+        for (const g of prior?.groups ?? []) sum.addGroup(g.values, g.count);
+        for (const g of groups) sum.addGroup(g.values, g.count);
+        running = {
+          start: prior?.start ?? args.start,
+          next: calls.partial?.resumeStart ?? "",
+          matched: (prior?.matched ?? 0) + counter.total,
+          searched: (prior?.searched ?? 0) + searched,
+          scanned: (prior?.scanned ?? 0) + calls.scanned,
+          totalRecords: prior?.totalRecords ?? calls.totalRecords,
+          calls: (prior?.calls ?? 0) + 1,
+          seconds: (prior?.seconds ?? 0) + (calls.partial?.seconds ?? Math.round((Date.now() - began) / 1000)),
+          groups: sum.groups(),
+        };
+      }
+      const through = calls.partial ? (calls.partial.coveredThrough ?? null) : args.end;
+      const token = running && calls.partial?.resumeStart && calls.partial.coveredThrough ? encodeToken(running, key) : undefined;
+      const runningLine =
+        running && prior
+          ? `Running total, ${running.start} to ${through ?? "(no whole day yet)"} over ${running.calls} call(s): ${n(running.matched)} matching ${noun}(s) of ${n(running.searched)} searched (${n(running.scanned)} read). By ${groupBy.join(", ")}: ${running.groups.slice(0, 15).map((g) => `${g.values.join(" / ")} ${n(g.count)}`).join("; ")}.${calls.partial ? " Not finished; continue with continueWith." : " The range is finished; these are the final totals."}`
+          : "";
+      const listed = `Listed ${n(results.length)} of ${n(counter.total)} matches; ${n(calls.scanned)} ${noun}s scanned (${n(searched)} with transcripts${partial ? ", read so far" : ""}).`;
       const lines = [
         partial?.headline ?? "",
-        `${counter.total} of ${searched} call(s) with a transcript${partial ? " read so far" : ""} match ${args.regex ? `/${args.query}/` : `"${args.query}"`} (${args.match}, speaker ${args.speaker}).`,
+        `${n(counter.total)} of ${n(searched)} ${noun}(s) with a transcript${partial ? " read so far" : ""} match ${args.regex ? `/${args.query}/` : `"${args.query}"`} (${args.match}, speaker ${args.speaker}).`,
+        runningLine,
         counter.total > 0 ? `By ${counter.fields.join(", ")}:\n${groups.slice(0, 30).map((g) => `- ${g.values.join(" / ")}: ${g.count}`).join("\n")}` : "",
         ...results.map((r) => `${r.heading}\n${(r.snippets as string[]).map((s) => `  > ${s}`).join("\n")}`),
-        counter.total > results.length ? `Listed ${results.length} of ${counter.total} matches; raise max_results or narrow with where.` : "",
-        ...warnings.map((w) => `Warning: ${w}`),
+        `${listed}${counter.total > results.length ? " Raise max_results or narrow with where to list more; the counts above already cover every match." : ""} Scanned = ${noun}s Netic returned for the range${args.where ? " that pass where" : ""}; with transcripts = those that had a transcript to search, the denominator for matches.`,
+        ...warningLines(warnings),
         footer({
           tenant: calls.client.tenant,
           label: calls.label,
@@ -530,21 +649,29 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
           hasMore: calls.hasMore,
           scanned: calls.scanned,
           filtered: true,
+          rowsText: `listed ${n(results.length)} of ${n(counter.total)} matches; ${n(calls.scanned)} ${noun}s scanned (${n(searched)} with transcripts) of ${n(calls.totalRecords)} in range`,
           apiCalls: calls.apiCalls,
           notes,
         }),
       ];
+      const fields = partialFields(calls.partial, args.end);
+      if (token && fields.continueWith && typeof fields.continueWith === "object") fields.continueWith = { ...fields.continueWith, token };
       return textResult(lines.filter(Boolean).join("\n\n"), {
         tenant: calls.client.tenant,
         source: args.source,
         query: args.query,
         matched: counter.total,
+        listed: results.length,
         searched,
+        scanned: calls.scanned,
+        countsExplained:
+          "matched: every matching call in what was read (not just the listed ones). searched: calls with a transcript, the denominator for matched. scanned: calls Netic returned for the range (after where). listed: how many of the matches are in results (max_results).",
         groupBy: counter.fields,
         groups,
         results: results.map(({ heading: _h, ...r }) => r),
         transcripts: calls.stats,
-        ...partialFields(calls.partial, args.end),
+        ...fields,
+        ...(running ? { runningTotal: { ...running, through, finished: !calls.partial } } : {}),
         notes,
         warnings,
         totalRecords: calls.totalRecords,
@@ -566,7 +693,9 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         "source=inbound (default): calls to the Netic AI agent, Agent/User turns, then the team's leg after a live transfer (postTransferTranscript, Speaker N turns) as a second block. " +
         "source=text: text conversations with the Netic AI (modality inbound_text or recapture_text), Agent/User/Human agent turns, with textStatus and stoppedReason beside each. " +
         "source=outbound: human CSR calls from ServiceTitan, CXR (the CSR) and Customer turns, with the qa_* scorecard columns beside each call. All come from the API. " +
-        "Dates are YYYY-MM-DD, both inclusive, tenant local time. Transcripts contain customer names, phones, and addresses.",
+        "Each inbound call carries transferAnswered (true, false, or blank when the AI never transferred) and transferredTo; each text conversation carries handoffTeamReplied. " +
+        `Batches stop at max_total_chars (default 60000, capped at ${MAX_TOTAL_CHARS} so the result stays inline). ` +
+        "Dates are YYYY-MM-DD, both inclusive, tenant local time. Transcripts and call summaries both contain customer names, phones, and addresses; do not repeat them beyond what the user asked for.",
       inputSchema: {
         tenant: tenantArg(ctx),
         start: startArg,
@@ -577,7 +706,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
           .boolean()
           .default(false)
           .describe(
-            `source=inbound only: return Netic's call summary (callSummary, and callSummaryIncludesHumanLeg) instead of the transcript. Much smaller and faster, so batches hold many more calls; calls without a summary are skipped. Summaries exist only from ${SUMMARIES_SINCE}.`,
+            `source=inbound only: return Netic's call summary (callSummary, and callSummaryIncludesHumanLeg) instead of the transcript. Much smaller and faster, so batches hold many more calls; calls without a summary are skipped. Summaries exist only from ${SUMMARIES_SINCE}; for a range that ends before then, full transcripts are returned instead (summariesFellBack). Summaries carry names, addresses, and phones like transcripts.`,
           ),
         ids: z.array(z.string().min(1)).min(1).max(200).optional().describe("Call ids or ServiceTitan call ids to return. Other filters still apply."),
         where: whereArg,
@@ -593,14 +722,23 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
           .max(20_000)
           .default(4000)
           .describe("Truncate each transcript (and, separately, its post-transfer leg) to about this many characters. Default 4000 (the median inbound call is under 1000)."),
-        max_total_chars: z.number().int().min(1000).max(200_000).default(60_000).describe("Stop the batch before transcripts pass this many characters. Default 60000."),
+        max_total_chars: z
+          .number()
+          .int()
+          .min(1000)
+          .max(200_000)
+          .default(60_000)
+          .describe(
+            `Stop the batch before transcripts pass this many characters. Default 60000; values above ${MAX_TOTAL_CHARS} are capped at ${MAX_TOTAL_CHARS}, because a bigger result overflows Claude's inline limit and is dumped to a file. Page with next_offset instead.`,
+          ),
         csv_path: csvPathArg.describe("source=inbound only. " + (csvPathArg.description ?? "")),
       },
       annotations: READ_ONLY,
     },
     guarded(async (args) => {
       const calls = await collectCalls(ctx, args);
-      const summaries = args.summaries_only;
+      const summaries = args.summaries_only && !calls.summariesFellBack;
+      const maxTotal = Math.min(args.max_total_chars, MAX_TOTAL_CHARS);
       const summaryOf = (r: Row) => (typeof r.callSummary === "string" ? r.callSummary : "");
       let selected = calls.rows.filter((r) => (summaries ? summaryOf(r).trim() !== "" : hasTranscript(r)));
       if (args.ids) {
@@ -616,7 +754,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         const row = selected[i]!;
         if (summaries) {
           const t = truncate(summaryOf(row), args.max_chars_per_call);
-          if (batch.length > 0 && chars + t.text.length > args.max_total_chars) break;
+          if (batch.length > 0 && chars + t.text.length > maxTotal) break;
           chars += t.text.length;
           batch.push({ ...calls.meta(row), callSummaryIncludesHumanLeg: row.callSummaryIncludesHumanLeg ?? null, truncated: t.truncated, callSummary: t.text });
           blocks.push(`### ${calls.heading(row)}\n${t.text}`);
@@ -627,7 +765,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         const postText = postTransferText(row);
         const p = postText !== undefined ? truncate(postText, args.max_chars_per_call) : undefined;
         const size = t.text.length + (p?.text.length ?? 0);
-        if (batch.length > 0 && chars + size > args.max_total_chars) break;
+        if (batch.length > 0 && chars + size > maxTotal) break;
         chars += size;
         batch.push({
           ...calls.meta(row),
@@ -640,7 +778,20 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
       }
       const nextOffset = i < selected.length ? i : null;
       const notes = [...calls.notes];
-      const warnings = columnWarnings(calls.scan, { where: args.where });
+      const warnings = [...columnWarnings(calls.scan, { where: args.where }), ...modalityWarning(calls.scan.modalityMismatches ?? 0, calls.askedModality)];
+      if (args.max_total_chars > MAX_TOTAL_CHARS) {
+        warnings.push(`max_total_chars ${args.max_total_chars} was capped at ${MAX_TOTAL_CHARS} so the result fits inline; page with next_offset for the rest.`);
+      }
+      if (calls.summariesFellBack) {
+        warnings.push(`summaries_only ignored: summaries start ${SUMMARIES_SINCE} and this range ends ${args.end}, so these are full transcripts (fewer calls fit a batch).`);
+      } else if (summaries && args.start < SUMMARIES_SINCE) {
+        const without = calls.rows.filter((r) => summaryOf(r).trim() === "").length;
+        if (without > 0) {
+          warnings.push(
+            `${without} call(s) have no summary and are skipped (summaries start ${SUMMARIES_SINCE}). For their transcripts, call again with end=${addDays(SUMMARIES_SINCE, -1)} and summaries_only=false.`,
+          );
+        }
+      }
       const kind = summaries ? "summary" : "transcript";
       const partial = calls.partial ? partialMessages(calls.partial, args.start, args.end, calls.noun) : undefined;
       if (partial) {
@@ -657,7 +808,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         partial?.headline ?? "",
         `Calls ${args.offset + 1} to ${args.offset + batch.length} of ${selected.length} selected (${chars} ${kind} characters).${nextOffset !== null ? ` Next batch: offset=${nextOffset}.` : last}`,
         ...blocks,
-        ...warnings.map((w) => `Warning: ${w}`),
+        ...warningLines(warnings),
         footer({
           tenant: calls.client.tenant,
           label: calls.label,
@@ -679,6 +830,7 @@ export function registerTranscriptTools(server: McpServer, ctx: AppContext): voi
         tenant: calls.client.tenant,
         source: args.source,
         summariesOnly: summaries,
+        ...(calls.summariesFellBack ? { summariesFellBack: true } : {}),
         selected: selected.length,
         offset: args.offset,
         returned: batch.length,

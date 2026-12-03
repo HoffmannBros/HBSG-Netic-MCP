@@ -69,7 +69,9 @@ describe("tools against a fake Netic API", () => {
     const text = textOf(result);
     expect(text).toContain("150 of 1234 row(s)");
     expect(text).toContain("hasMore: true");
-    expect(text).toMatch(/\| date \| phoneNumber \|/);
+    expect(text).toMatch(/\| date \| /);
+    // phoneNumber is opt-in: listed as available, not shown by default.
+    expect(text).not.toMatch(/\| phoneNumber \|/);
     expect(seen.every((s) => s.method === "GET")).toBe(true);
     expect(seen[0]?.auth).toBe("Bearer fake-stl-token");
     expect(seen[0]?.url.searchParams.get("createdOnOrAfter")).toBe("2026-09-01");
@@ -230,7 +232,8 @@ describe("tools against a fake Netic API", () => {
     const group = s.groups.find((g) => g.values[0] === "group");
     expect(group).toMatchObject({ rows: 7, jobHours: 614.6, availableHours: 622.3, percentBooked: 99 });
     expect(s.groups.find((g) => g.values[1] === "HVAC Maintenance")?.percentBooked).toBeNull();
-    expect(textOf(result)).not.toContain("Warning");
+    expect(textOf(result)).not.toContain("Warning:");
+    expect(textOf(result)).toContain("Warnings: none.");
   });
 
   it("warns when a sum mixes group rows with their member units", async () => {
@@ -320,7 +323,8 @@ describe("tools against a fake Netic API", () => {
       const s = result.structuredContent as Structured;
       expect(s.availableColumns).toEqual(expect.arrayContaining(["id", "tenant", "date", "category", "leadSource", "phoneNumber", "trade", "reason"]));
       expect(s.warnings).toEqual([]);
-      expect(s.notes).toEqual([]);
+      expect(s.notes).toEqual([expect.stringMatching(/UTC \(Z\).*local_times=true/)]);
+      expect(textOf(result)).toContain("Warnings: none.");
     });
 
     it("warns about a fields name that no row has, instead of returning blank rows silently", async () => {

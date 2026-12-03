@@ -28,6 +28,15 @@ export class GroupCounter {
     for (const row of rows) this.add(row);
   }
 
+  /** Add a count already tallied elsewhere (a previous call's running total). */
+  addGroup(values: string[], count: number): void {
+    this.total += count;
+    const key = JSON.stringify(values);
+    const group = this.counts.get(key);
+    if (group) group.count += count;
+    else this.counts.set(key, { values: [...values], count });
+  }
+
   /** Largest group first; ties in field-value order. */
   groups(): Group[] {
     return [...this.counts.values()].sort((a, b) => b.count - a.count || a.values.join("\u0000").localeCompare(b.values.join("\u0000")));

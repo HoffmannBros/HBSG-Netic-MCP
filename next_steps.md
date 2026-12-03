@@ -2,7 +2,8 @@
 
 Handoff state for HBSG-Netic-MCP.
 
-**Last updated:** 2026-12-02 (v0.6.0 released: spec v1.4.0, API transcripts, call summaries,
+**Last updated:** 2026-12-03 (fixes from the 2026-12-02 live test in the working tree, not
+committed; see the first section below. Before that, 2026-12-02: v0.6.0 released: spec v1.4.0, API transcripts, call summaries,
 SMS messages, SMS consent, transcript time budget. Merged to `main`, tagged, GitHub Release
 with `dist/hbsg-netic-0.6.0.mcpb`. Gate 303 pass; smoke OK on all four tenants. Not yet
 installed in Claude Desktop.)
@@ -41,6 +42,34 @@ inline rows; done), `~/.claude/plans/c-users-justin-schmidt-downloads-online-foa
 | Install v0.3.0 in Claude Desktop | done 2026-09-30: installed over v0.2.0, both test questions answered correctly |
 | Install v0.4.0 in Claude Desktop | done before 2026-10-22 (date not recorded): the transcript tools show up in the connector |
 | Tag and GitHub Release | done: `v0.5.0` 2026-11-11 (`v0.4.0` 2026-10-22, `v0.3.0` 2026-09-30, `v0.2.0` before it; v0.1.0 was never released) |
+
+## Fixes from Justin's 2026-12-02 live test (2026-12-03; uncommitted, unreleased, version still 0.6.0)
+
+Nine reported problems, all in the working tree; `npm test` 318 pass. Live check through the
+built server: stl November "warranty" search now 34 s and 32 s wall clock per call (was about
+52 s), running totals add up across calls; blue consent counts_only returns no phones.
+
+- Transcript budget 30 s plus a 6 s hard stop (`NETIC_TRANSCRIPT_BUDGET_MS` still overrides).
+  Search returns `continueWith.token`; `continue_token` gives `runningTotal` (matched, searched,
+  groups) and `estimatedCallsLeft`. Footer now "listed N of M matches; X calls scanned (Y with
+  transcripts)" plus `countsExplained`.
+- speaker=user documented for "callers asking about X" (AI's warranty line inflated counts).
+- Texts: `handoffTeamReplied`; modality "Call" on text rows is Netic's value, now warned;
+  the empty message joins are Google LSA message leads and web forms, which are not SMS (see
+  `docs/netic-api.md` 2026-12-03). `modality=text` alias. Interactions truncate table cells
+  only; the text now points to `netic_get_call_transcripts ids`.
+- Consent: `counts_only` / `max_rows=0`, `crossTab`, `promotionalOptedInNotEligible`.
+- Call transcripts: `max_total_chars` capped at 80k with a warning; `transferAnswered` beside
+  each call; summary PII warning; `summaries_only` on a range ending before 2026-11-18 returns
+  transcripts (`summariesFellBack`), and a straddling range names the skipped calls.
+- `local_times=true` on the netic_get_* report tools; footer notes say which columns are UTC.
+- Every tool prints "Warnings: none." when there are none; the column list shows with `fields`.
+- `phoneNumber` dropped from interaction default columns.
+- QA scores: not a regression. 83 of 139 nash scorecards (11/23 to 11/29) are all N/A with
+  `aggregate_score` 0; graded calls average 0.463. Left unchanged at Justin's instruction;
+  candidate fix: treat `qa_score` as blank when `qa_scored_items` is 0.
+
+Next: Justin reviews, then commit, bump to 0.6.1 or 0.7.0, pack, release, install.
 
 ## v0.6.0 (released 2026-12-02; not yet installed)
 

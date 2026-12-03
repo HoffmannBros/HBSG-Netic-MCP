@@ -14,6 +14,20 @@ import { startFakeNetic, type FakeNetic, type FakeRow, type Seen, startServerAga
 const CALL_DAY = "2026-11-20";
 const TEXT_DAY = "2026-11-21";
 const MONTH = { start: "2026-10-01", end: "2026-10-31" };
+/** Text conversations shaped like Blue Sky 2026-12-01: one labelled "Call", handoffs with and without a team reply. */
+const HANDOFF_DAY = "2026-11-22";
+
+function handoffRows(url: URL): FakeRow[] {
+  const transcripts = url.searchParams.get("include_transcript") === "all";
+  const base = { tenant: "Hoffmann STL", reason: "r", subReason: "s", date: "11/22/2026 10:00", textStatus: "handed_off", stoppedReason: null, transferAnswered: null, transferredTo: null };
+  const rows: FakeRow[] = [
+    { ...base, id: "h1", modality: "Text", leadSource: "text-me-widget", lastTeamMessageAt: "2026-11-22T17:00:00.000Z", lastActivityAt: "2026-11-22T17:00:00.000Z" },
+    { ...base, id: "h2", modality: "Call", leadSource: "Google LSA - Example", lastTeamMessageAt: null, lastActivityAt: "2026-11-22T17:30:00.000Z" },
+    { ...base, id: "h3", modality: "Text", leadSource: "Google LSA - Example", textStatus: "texting", lastTeamMessageAt: null, lastActivityAt: "2026-11-22T18:00:00.000Z" },
+  ];
+  if (transcripts) for (const r of rows) r.transcript = "Agent: Hi.\nUser: My heater is out.";
+  return rows;
+}
 
 function callRows(url: URL): FakeRow[] {
   const transcripts = url.searchParams.get("include_transcript") === "all";
@@ -21,7 +35,7 @@ function callRows(url: URL): FakeRow[] {
   const base = { tenant: "Hoffmann STL", modality: "call", trade: "HVAC", reason: "r", subReason: "s", date: "11/20/2026 09:00" };
   const rows: FakeRow[] = [
     { ...base, id: "a1", phoneNumber: "+15555550101", category: "Booked", serviceTitanCallId: "7001" },
-    { ...base, id: "a2", phoneNumber: "+15555550102", category: "Transferred", serviceTitanCallId: "7002", transferredTo: "Dispatch" },
+    { ...base, id: "a2", phoneNumber: "+15555550102", category: "Transferred", serviceTitanCallId: "7002", transferredTo: "Dispatch", transferAnswered: true },
     { ...base, id: "a3", phoneNumber: "+15555550103", category: "Handled", serviceTitanCallId: "7003" },
   ];
   if (transcripts) {
@@ -89,6 +103,7 @@ beforeAll(async () => {
     }
     if (modality === "call" && (from === CALL_DAY || from === "2026-11-10")) return { rows: callRows(url) };
     if ((modality === "inbound_text" || modality === "recapture_text") && from === TEXT_DAY) return { rows: textRows(url) };
+    if (modality === "inbound_text" && from === HANDOFF_DAY) return { rows: handoffRows(url) };
     return undefined;
   });
   seen = fake.seen;
@@ -296,9 +311,12 @@ describe("time budget", () => {
 
   beforeAll(async () => {
     fake.route(async (url) => {
-      if (!url.pathname.endsWith("/interactions") || url.searchParams.get("createdOnOrAfter") !== SLOW.start) return undefined;
+      const from = url.searchParams.get("createdOnOrAfter") ?? "";
+      if (!url.pathname.endsWith("/interactions") || from < SLOW.start || from > SLOW.end) return undefined;
       await sleep(80);
-      return { rows: SLOW_ROWS };
+      // A continued call starts later in the range: only that day onward, as Netic would.
+      const fromDay = Number(from.slice(8, 10));
+      return { rows: SLOW_ROWS.filter((r) => Number(String(r.date).slice(3, 5)) >= fromDay) };
     });
     slow = await startServerAgainst(
       fake,
@@ -338,7 +356,7 @@ describe("time budget", () => {
     expect(s.read % 1000).toBe(0);
     const days = s.read / 1000;
     expect(s.coveredThrough).toBe(day(days));
-    expect(s.continueWith).toEqual({ start: day(days + 1), end: SLOW.end });
+    expect(s.continueWith).toMatchObject({ start: day(days + 1), end: SLOW.end });
     expect(s.searched).toBe(s.read);
     expect(s.matched).toBe(s.read / 10);
     expect(s.warnings[0]).toBe(`Time budget reached: read ${s.read} of 10000 call(s) in 2026-08-01 to 2026-08-10; counts and results cover 2026-08-01 to ${day(days)} only.`);
@@ -370,4 +388,141 @@ describe("time budget", () => {
     expect(s.warnings[0]).toMatch(/^Time budget reached/);
     expect(textOf(result)).toMatch(/^Partial result/);
   });
+
+  describe("continue_token running totals", () => {
+  // Uses the slow server from the time budget block above.
+  it("adds counts and groups across partial calls until the range is finished", async () => {
+    let token: string | undefined;
+    let start = SLOW.start;
+    let last: Record<string, unknown> | undefined;
+    let estimates = 0;
+    for (let i = 0; i < 40; i += 1) {
+      const result = await slow.client.callTool({
+        name: "netic_search_call_transcripts",
+        arguments: { tenant: "stl", query: "duct", ...SLOW, start, ...(token ? { continue_token: token } : {}) },
+      });
+      expect(result.isError, textOf(result)).toBeFalsy();
+      last = result.structuredContent as Record<string, unknown>;
+      if (!last.timedOut) break;
+      if (typeof last.estimatedCallsLeft === "number") estimates += 1;
+      const cw = last.continueWith as { start: string; token?: string };
+      expect(cw.token).toBeTruthy();
+      start = cw.start;
+      token = cw.token;
+    }
+    expect(last?.timedOut).toBe(false);
+    expect(estimates).toBeGreaterThan(0);
+    const running = last?.runningTotal as { matched: number; searched: number; finished: boolean; start: string; groups: Array<{ count: number }> };
+    expect(running).toMatchObject({ matched: 1000, searched: 10_000, finished: true, start: SLOW.start });
+    expect(running.groups.reduce((a, g) => a + g.count, 0)).toBe(1000);
+  }, 60_000);
+
+  it("refuses a token from a different search or the wrong start", async () => {
+    const first = await slow.client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "duct", ...SLOW } });
+    const cw = (first.structuredContent as { continueWith: { start: string; token: string } }).continueWith;
+    const other = await slow.client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "furnace", ...SLOW, start: cw.start, continue_token: cw.token } });
+    expect(other.isError).toBe(true);
+    expect(textOf(other)).toMatch(/belongs to a different search/);
+    const wrongStart = await slow.client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "duct", ...SLOW, continue_token: cw.token } });
+    expect(wrongStart.isError).toBe(true);
+    expect(textOf(wrongStart)).toMatch(/call with start=/);
+  }, 30_000);
 });
+});
+
+describe("text handoffs and modality labels", () => {
+  const day = { start: HANDOFF_DAY, end: HANDOFF_DAY };
+
+  it("derives handoffTeamReplied and warns about a text row labelled Call", async () => {
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", source: "text", ...day } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const s = result.structuredContent as { calls: Array<Record<string, unknown>>; warnings: string[] };
+    expect(s.calls.map((c) => c.handoffTeamReplied)).toEqual([true, false, null]);
+    expect(s.calls[1]).toMatchObject({ modality: "Call", leadSource: "Google LSA - Example" });
+    expect(s.warnings).toEqual([expect.stringMatching(/^1 row\(s\) returned for modality=inbound_text carry a different modality value/)]);
+  });
+
+  it("netic_get_interactions accepts modality=text, keeps phoneNumber out of the defaults, and converts UTC with local_times", async () => {
+    seen.length = 0;
+    const result = await client.callTool({ name: "netic_get_interactions", arguments: { tenant: "stl", modality: "text", local_times: true, ...day } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    expect(interactionRequests().every((r) => r.url.searchParams.get("modality") === "inbound_text")).toBe(true);
+    const s = result.structuredContent as { columns: string[]; availableColumns: string[]; rows: Array<Record<string, unknown>>; warnings: string[]; notes: string[] };
+    expect(s.columns).not.toContain("phoneNumber");
+    expect(s.availableColumns).toEqual(expect.arrayContaining(["handoffTeamReplied"]));
+    // The fake's utilization envelope says America/Denver.
+    expect(s.rows[0]?.lastActivityAt).toBe("2026-11-22T10:00:00.000-07:00");
+    expect(s.notes.join(" ")).toMatch(/converted from UTC to tenant local time \(America\/Denver\)/);
+    expect(s.warnings.join(" ")).toMatch(/carry a different modality value/);
+  });
+
+  it("shows availableColumns and an explicit no-warnings line when fields is passed", async () => {
+    const result = await client.callTool({ name: "netic_get_interactions", arguments: { tenant: "stl", modality: "call", fields: ["id", "category"], ...callDay } });
+    const s = result.structuredContent as { availableColumns: string[]; warnings: string[] };
+    expect(s.availableColumns).toEqual(expect.arrayContaining(["id", "category", "phoneNumber", "transferredTo"]));
+    expect(s.warnings).toEqual([]);
+    const text = textOf(result);
+    expect(text).toMatch(/Showing 2 of \d+ columns\. All columns: /);
+    expect(text).toContain("Warnings: none.");
+  });
+});
+
+describe("search counts wording and call columns", () => {
+  it("says listed N of M matches and explains both denominators", async () => {
+    const result = await client.callTool({ name: "netic_search_call_transcripts", arguments: { tenant: "stl", query: "invoice", max_results: 0, ...callDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const s = result.structuredContent as { matched: number; listed: number; searched: number; scanned: number; countsExplained: string };
+    expect(s).toMatchObject({ matched: 1, listed: 0, searched: 2, scanned: 3 });
+    expect(s.countsExplained).toMatch(/denominator/);
+    const text = textOf(result);
+    expect(text).toContain("listed 0 of 1 matches; 3 calls scanned (2 with transcripts) of 3 in range");
+    expect(text).toMatch(/with transcripts = those that had a transcript to search, the denominator for matches/);
+    expect(text).toContain("Warnings: none.");
+  });
+
+  it("documents speaker=user for caller questions and PII in summaries", async () => {
+    const tools = await client.listTools();
+    const search = tools.tools.find((t) => t.name === "netic_search_call_transcripts")!;
+    expect(search.description).toMatch(/use speaker=user/);
+    expect(search.description).toMatch(/manufacturer warranty/);
+    const get = tools.tools.find((t) => t.name === "netic_get_call_transcripts")!;
+    expect(get.description).toMatch(/Transcripts and call summaries both contain customer names/);
+  });
+
+  it("returns transferAnswered beside each call", async () => {
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", summaries_only: true, ...callDay } });
+    const s = result.structuredContent as { calls: Array<Record<string, unknown>> };
+    expect(s.calls.find((c) => c.id === "a2")).toMatchObject({ transferredTo: "Dispatch", transferAnswered: true });
+  });
+
+  it("caps max_total_chars at 80000 with a warning", async () => {
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", max_total_chars: 200_000, ...callDay } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const s = result.structuredContent as { warnings: string[] };
+    expect(s.warnings).toContain("max_total_chars 200000 was capped at 80000 so the result fits inline; page with next_offset for the rest.");
+  });
+});
+
+describe("summaries_only before summaries exist", () => {
+  it("returns full transcripts for a range that ends before 2026-11-18", async () => {
+    seen.length = 0;
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", summaries_only: true, start: "2026-11-10", end: "2026-11-16" } });
+    expect(result.isError, textOf(result)).toBeFalsy();
+    const req = interactionRequests();
+    expect(req.length).toBeGreaterThan(0);
+    expect(req.every((r) => r.url.searchParams.get("include_transcript") === "all" && !r.url.searchParams.has("include_summary"))).toBe(true);
+    const s = result.structuredContent as { summariesOnly: boolean; summariesFellBack: boolean; selected: number; calls: Array<Record<string, unknown>>; warnings: string[] };
+    expect(s.summariesOnly).toBe(false);
+    expect(s.summariesFellBack).toBe(true);
+    expect(s.selected).toBe(2);
+    expect(s.calls[0]?.transcript).toMatch(/furnace makes a rattle/);
+    expect(s.warnings.join(" ")).toMatch(/summaries_only ignored: summaries start 2026-11-18/);
+  });
+
+  it("names the calls skipped for lack of a summary when the range straddles 2026-11-18", async () => {
+    const result = await client.callTool({ name: "netic_get_call_transcripts", arguments: { tenant: "stl", summaries_only: true, start: "2026-11-10", end: CALL_DAY } });
+    const s = result.structuredContent as { warnings: string[] };
+    expect(s.warnings.join(" ")).toMatch(/1 call\(s\) have no summary and are skipped .* end=2026-11-17 and summaries_only=false/);
+  });
+});
+

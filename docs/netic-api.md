@@ -290,3 +290,31 @@ four tenants for the window 2026-11-25 to 2026-12-01 (texts/messages: the UTC da
   cursor `pagination` of `{limit, hasMore, nextCursor}` with no total. All 20 sampled rows
   were `globalSmsStatus` `subscribed`, `promotionalSmsStatus` `unknown`, `fsmDoNotText`
   false. Before v0.6.0 the client refused this path (outside the metrics prefix).
+
+### 2026-12-03, text joins, handoffs, QA scores, transcript timing (GET only)
+
+- **Text interactions vs. `texts/messages` (blue, 2026-12-01).** 3 `inbound_text` rows, all
+  `textStatus` `handed_off`. Two are Google LSA message leads (`leadSource` "Google LSA -
+  ..."): `lastCustomerMessageAt` and `lastNeticMessageAt` are set, but `texts/messages` over
+  11-25 to 12-02 has no message for either, by `interaction_id` or by customer phone. LSA
+  messaging is not SMS, so the messages endpoint (SMS only) never has them. The third is a
+  web-form text-me lead: its `User:` turn is the submitted form, not an SMS, so only the AI's
+  SMS is in `texts/messages`. Not a join bug; the ids match where SMS exists.
+- **Modality "Call" on text rows.** One of the three (an LSA lead) has `modality` "Call" and
+  category Transferred while returned for `modality=inbound_text`; November had 3 of 32 such
+  rows on blue. Netic's own value; tools pass it through and warn.
+- **Handoffs on texts.** Every November blue `handed_off` text had `transferAnswered`,
+  `transferredTo`, and `postTransferTranscript` null; 4 of 6 had `lastTeamMessageAt`. That is
+  the only sign a human replied (`handoffTeamReplied`).
+- **Calls `transferAnswered`** (nash 2026-11-25, 126 calls): true on 25, false on 6, null on
+  95, matching the summary prefixes "AI, then transferred to a team member", "AI, then
+  transferred, not answered", and "AI only" one for one.
+- **Outbound QA scores (nash 11-23 to 11-29).** 144 calls, 139 with a scorecard, average
+  `aggregate_score` 0.187. 83 of the 139 have every item N/A and `aggregate_score` 0; the 56
+  graded calls average 0.463, and each graded call's score equals the mean of its applicable
+  item scores (items 0.2 to 1 in steps of 0.2, no weights in the JSON). Derivation unchanged
+  since v0.5.0; not a regression.
+- **Transcript search timing (stl November, "warranty", speaker user).** With the 30 s budget:
+  34.2 s and 31.7 s wall clock per call (was about 52 s at 40/48 s), 147 and 236 calls/s.
+- **SMS consent (blue, whole ledger).** 8,245 rows, 2,663 campaign eligible; 62 are
+  promotional opted_in but not eligible: 54 global opted_out, 8 `fsmDoNotText` true.

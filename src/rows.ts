@@ -4,6 +4,8 @@ import { addScorecardColumns } from "./scorecard.js";
 
 export type Where = Record<string, string | string[]>;
 
+const hasOwn = (row: Row, key: string) => Object.prototype.hasOwnProperty.call(row, key);
+
 export const BLANK = "(blank)";
 
 /** Group and filter key for a cell: null, undefined, and "" all read as blank. */
@@ -44,12 +46,39 @@ export function stripTranscripts(rows: Row[], report: Report, include: boolean):
   return rows.map((r) => dropColumns(r, TRANSCRIPT_COLUMNS));
 }
 
+/**
+ * Text interactions: whether a handed-off conversation got a reply from the
+ * team. Netic leaves transferredTo, transferAnswered, and postTransferTranscript
+ * null on texts (live 2026-12-02, blue: every handed_off text in November), so
+ * a team message after the handoff (lastTeamMessageAt) is the only sign a
+ * human picked it up. null when the row is not a handed-off text.
+ */
+export function handoffTeamReplied(row: Row): boolean | null {
+  if (row.textStatus !== "handed_off") return null;
+  return typeof row.lastTeamMessageAt === "string" && row.lastTeamMessageAt !== "";
+}
+
 /** Columns computed from other columns, added to every scanned row of a report. */
 export function deriveColumns(report: string, row: Row): void {
   if (report === "outbound_calls") addScorecardColumns(row);
+  if (report === "interactions" && hasOwn(row, "textStatus") && !hasOwn(row, "handoffTeamReplied")) row.handoffTeamReplied = handoffTeamReplied(row);
 }
 
-const hasOwn = (row: Row, key: string) => Object.prototype.hasOwnProperty.call(row, key);
+/** Whether a row's own modality cell disagrees with the modality asked for (Netic labels a few text rows "Call"). */
+export function modalityMismatch(row: Row, asked: string | undefined): boolean {
+  if (!asked || typeof row.modality !== "string" || row.modality === "") return false;
+  const isCall = row.modality.trim().toLowerCase() === "call";
+  return asked === "call" ? !isCall : isCall;
+}
+
+/** Warning for rows whose modality cell disagrees with the modality asked for. */
+export function modalityWarning(mismatched: number, asked: string | undefined): string[] {
+  if (!asked || mismatched === 0) return [];
+  return [
+    `${mismatched} row(s) returned for modality=${asked} carry a different modality value (e.g. "Call" on a text conversation). That value is Netic's own, passed through unchanged; Netic returned them for ${asked}, and their textStatus and transcript are a text conversation's. Some are Google LSA message leads (leadSource "Google LSA ...").`,
+  ];
+}
+
 
 /** What a warning needs to know about the rows a tool looked at. */
 export interface ColumnSource {
@@ -76,7 +105,13 @@ export class RowScan implements ColumnSource {
   private readonly seen = new Set<string>();
   private readonly pending: Set<string>;
 
-  constructor(report: string, opts: { where?: Where | undefined; extra?: ((row: Row) => boolean) | undefined; watch?: Array<string | undefined> | undefined } = {}) {
+  /** Rows whose modality cell disagrees with opts.modality. */
+  modalityMismatches = 0;
+
+  constructor(
+    report: string,
+    opts: { where?: Where | undefined; extra?: ((row: Row) => boolean) | undefined; watch?: Array<string | undefined> | undefined; modality?: string | undefined } = {},
+  ) {
     const whereFn = wherePredicate(opts.where);
     const extra = opts.extra;
     const user = whereFn && extra ? (r: Row) => whereFn(r) && extra(r) : (whereFn ?? extra);
@@ -85,6 +120,7 @@ export class RowScan implements ColumnSource {
     this.filter = (row) => {
       deriveColumns(report, row);
       this.scanned += 1;
+      if (modalityMismatch(row, opts.modality)) this.modalityMismatches += 1;
       if (this.scanned <= 100 || this.scanned % 100 === 0) for (const k of Object.keys(row)) this.seen.add(k);
       for (const name of this.pending) {
         if (hasOwn(row, name)) {

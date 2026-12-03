@@ -4,7 +4,7 @@ import { NeticRequestError, type NeticClient, type Row } from "../client.js";
 import type { AppContext } from "../context.js";
 import { addDays, rangeViolation } from "../dates.js";
 import { MODALITIES } from "../endpoints.js";
-import { footer, markdownTable, textResult } from "../format.js";
+import { footer, markdownTable, textResult, warningLines } from "../format.js";
 import {
   LEAD_DEFAULT_COLUMNS,
   annotateContacts,
@@ -254,7 +254,7 @@ export function registerLeadTools(server: McpServer, ctx: AppContext): void {
       if (!args.fields && shown.length > 0) {
         lines.push(`Showing ${columns.length} of ${available.length} columns. All columns: ${available.join(", ")}. Pass fields to choose.`);
       }
-      for (const w of warnings) lines.push(`Warning: ${w}`);
+      lines.push(...warningLines(warnings));
       const hasMore = c.rows.length > shown.length;
       lines.push(
         footer({

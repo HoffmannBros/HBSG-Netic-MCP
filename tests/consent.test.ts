@@ -179,3 +179,39 @@ describe("netic_get_sms_consent", () => {
     expect(seen).toHaveLength(0);
   });
 });
+
+describe("counts only and the cross-tab", () => {
+  it("summarizeConsent cross-tabs the three statuses and explains the opted-in gap", () => {
+    const rows = [
+      { globalSmsStatus: "subscribed", promotionalSmsStatus: "opted_in", fsmDoNotText: false },
+      { globalSmsStatus: "subscribed", promotionalSmsStatus: "opted_in", fsmDoNotText: null },
+      { globalSmsStatus: "opted_out", promotionalSmsStatus: "opted_in", fsmDoNotText: true },
+      { globalSmsStatus: "subscribed", promotionalSmsStatus: "opted_in", fsmDoNotText: true },
+      { globalSmsStatus: "subscribed", promotionalSmsStatus: "unknown", fsmDoNotText: null },
+    ];
+    const s = summarizeConsent(rows);
+    expect(s.campaignEligible).toBe(2);
+    expect(s.promotionalOptedInNotEligible).toEqual({ rows: 2, globalOptedOut: 1, fsmDoNotText: 2 });
+    expect(s.crossTab.reduce((a, c) => a + c.rows, 0)).toBe(5);
+    expect(s.crossTab).toContainEqual({ globalSmsStatus: "opted_out", promotionalSmsStatus: "opted_in", fsmDoNotText: "true", rows: 1, campaignEligible: false });
+    expect(s.crossTab).toContainEqual({ globalSmsStatus: "subscribed", promotionalSmsStatus: "opted_in", fsmDoNotText: "false", rows: 1, campaignEligible: true });
+  });
+
+  it("returns no rows, phones, or customer ids with counts_only or max_rows=0", async () => {
+    for (const args of [{ counts_only: true }, { max_rows: 0 }]) {
+      const result = await client.callTool({ name: "netic_get_sms_consent", arguments: { tenant: "stl", ...args } });
+      expect(result.isError, textOf(result)).toBeFalsy();
+      const s = result.structuredContent as unknown as ConsentResult & { countsOnly: boolean; crossTab: unknown[]; promotionalOptedInNotEligible: { rows: number } };
+      expect(s.rows).toEqual([]);
+      expect(s.countsOnly).toBe(true);
+      expect(s.totalRows).toBe(2500);
+      const opted = ROWS.filter((r) => r.promotionalSmsStatus === "opted_in").length;
+      expect(s.promotionalOptedInNotEligible.rows).toBe(opted - s.campaignEligible);
+      expect(s.crossTab.length).toBeGreaterThan(1);
+      const text = textOf(result);
+      expect(text).not.toMatch(/\+1555555\d{4}/);
+      expect(text).toContain("Counts only: no rows returned.");
+      expect(text).toMatch(/Promotional opted_in but not campaignEligible: \d+/);
+    }
+  });
+});

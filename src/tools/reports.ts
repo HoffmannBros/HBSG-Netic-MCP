@@ -3,9 +3,10 @@ import { z } from "zod";
 import type { Row } from "../client.js";
 import type { AppContext } from "../context.js";
 import { REPORT_INFO, type Modality, type Report } from "../endpoints.js";
-import { footer, markdownTable, textResult } from "../format.js";
+import { footer, markdownTable, textResult, warningLines } from "../format.js";
 import { rangeNotes, singleRangePage, walkRange } from "../paging.js";
-import { RowScan, columnWarnings, inlineColumns, project, stripTranscripts, type Where } from "../rows.js";
+import { RowScan, columnWarnings, inlineColumns, modalityWarning, project, stripTranscripts, type Where } from "../rows.js";
+import { localizeRows, tenantTimeZone } from "../timezone.js";
 import { scorecardItems } from "../scorecard.js";
 import { namePredicate, utilizationNotes, withBoardCell } from "../utilization.js";
 import {
@@ -15,6 +16,7 @@ import {
   fieldsArg,
   guarded,
   modalityArg,
+  withModality,
   reportRequest,
   snapshotDateArg,
   snapshotTimeArg,
@@ -54,9 +56,26 @@ interface CommonArgs {
   snapshot_time?: string | undefined;
   sent_at_or_after?: string | undefined;
   sent_before?: string | undefined;
+  local_times?: boolean | undefined;
 }
 
 /** Interaction columns the API adds only when asked, shown inline after the defaults when present. */
+/** What the footer says about UTC timestamps, per report, when local_times is off. */
+const TIMESTAMP_NOTE: Partial<Record<Report, string>> = {
+  interactions: "date and dateTime are tenant local; updatedAt, lastActivityAt, and the last*MessageAt columns are UTC (Z); pass local_times=true for local",
+  text_messages: "sent_at is UTC (Z) though the days asked for are local; pass local_times=true for local",
+  outbound_calls: "timestamps ending in Z are UTC; pass local_times=true for local",
+  scheduler_sessions: "timestamps ending in Z are UTC; pass local_times=true for local",
+  scheduler_bookings: "timestamps ending in Z are UTC; pass local_times=true for local",
+};
+
+const localTimesArg = z
+  .boolean()
+  .default(false)
+  .describe(
+    "Convert every UTC timestamp (ending in Z) in the rows to the tenant's local time with its offset, e.g. 2026-12-01T16:48:58.590Z becomes 2026-12-01T10:48:58.590-06:00 in Chicago. Same instant, so sorting and comparisons still work. Default false (Netic's values as sent).",
+  );
+
 const ASKED_INTERACTION_COLUMNS = ["transcript", "postTransferTranscript", "callSummary", "callSummaryIncludesHumanLeg", "callSummaryUpdatedAt"];
 
 async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extraFilter?: (row: Row) => boolean) {
@@ -66,7 +85,7 @@ async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extr
   const before = client.requestCount;
   const req = await reportRequest(client, report, { ...args, transcript, summary: args.include_summary, activity_since: args.activity_since });
   const params = req.params;
-  const scan = new RowScan(report, { where: args.where, extra: extraFilter, watch: args.fields });
+  const scan = new RowScan(report, { where: args.where, extra: extraFilter, watch: args.fields, modality: report === "interactions" ? args.modality : undefined });
   const result =
     args.page !== undefined
       ? await singleRangePage(client, report, params, req.walkStart, req.walkEnd, args.page, args.page_size ?? 100, scan.filter)
@@ -78,7 +97,9 @@ async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extr
   const apiCalls = client.requestCount - before;
   const scored = args.include_scorecard ? result.rows.map((r) => ({ ...r, qa_items: scorecardItems(r.analysis) })) : result.rows;
   const stripped = stripTranscripts(scored, report, args.include_transcript === true);
-  const rows = report === "utilization" ? withBoardCell(stripped) : stripped;
+  const boarded = report === "utilization" ? withBoardCell(stripped) : stripped;
+  const zone = args.local_times ? await tenantTimeZone(client) : undefined;
+  const rows = zone ? localizeRows(boarded, zone) : boarded;
   const picked = inlineColumns(rows, report, args.fields);
   const asked = report === "interactions" && !args.fields ? ASKED_INTERACTION_COLUMNS.filter((c) => picked.available.includes(c) && !picked.columns.includes(c)) : [];
   const columns = [...picked.columns, ...asked, ...(args.include_scorecard && !args.fields ? ["qa_items"] : [])];
@@ -87,18 +108,25 @@ async function runReport(ctx: AppContext, report: Report, args: CommonArgs, extr
   const notes = report === "utilization" ? utilizationNotes(result.extras) : [];
   notes.push(...rangeNotes(result, info.maxRangeDays));
   const added = [...(report === "utilization" ? ["board"] : []), ...(args.include_scorecard ? ["qa_items"] : [])];
-  const warnings = columnWarnings(scan, { fields: args.fields, where: args.where, added });
+  const warnings = [...columnWarnings(scan, { fields: args.fields, where: args.where, added }), ...modalityWarning(scan.modalityMismatches, args.modality)];
+  if (zone) notes.push(`timestamps converted from UTC to tenant local time (${zone}), same instants with the local offset`);
+  else if (TIMESTAMP_NOTE[report]) notes.push(TIMESTAMP_NOTE[report]);
   const lines = [
     `${info.label} for tenant ${client.tenant}${args.modality ? ` (modality ${args.modality})` : ""}.`,
     markdownTable(rows, columns),
   ];
-  if (!args.fields && rows.length > 0 && available.length > columns.length) {
-    lines.push(`Showing ${columns.length} of ${available.length} columns. All columns: ${available.join(", ")}. Pass fields to choose.`);
+  if (available.length > columns.length) {
+    lines.push(`Showing ${columns.length} of ${available.length} columns. All columns: ${available.join(", ")}.${args.fields ? "" : " Pass fields to choose."}`);
+  }
+  if (transcript) {
+    lines.push(
+      "Table cells are cut at 200 characters; structuredContent rows carry the whole transcript. To read whole transcripts for a few conversations, use netic_get_call_transcripts with ids (source=text for texts, inbound for calls).",
+    );
   }
   if (report === "outbound_calls" && args.include_transcript !== true) {
     lines.push("Transcripts omitted; pass include_transcript=true to include them (large).");
   }
-  for (const w of warnings) lines.push(`Warning: ${w}`);
+  lines.push(...warningLines(warnings));
   lines.push(
     footer({
       tenant: client.tenant,
@@ -162,7 +190,7 @@ const DESCRIPTIONS: Record<Exclude<Report, "interactions" | "scheduler_sessions"
 };
 
 const SUFFIX =
-  " Dates are YYYY-MM-DD, both inclusive, tenant local time. Auto-pages up to max_rows; the footer shows rows returned of totalRecords and hasMore, so check it before treating the rows as complete. " +
+  " Dates are YYYY-MM-DD, both inclusive, tenant local time; timestamps ending in Z are UTC unless local_times=true. Auto-pages up to max_rows; the footer shows rows returned of totalRecords and hasMore, so check it before treating the rows as complete. " +
   "The result lists availableColumns (every column the rows have; no need to fetch a row to learn them) and warnings: read warnings before trusting the rows, since an unknown fields or where name is reported there rather than as an error.";
 
 export function registerReportTools(server: McpServer, ctx: AppContext): void {
@@ -175,6 +203,7 @@ export function registerReportTools(server: McpServer, ctx: AppContext): void {
     max_rows: maxRowsArg,
     page: pageArg,
     page_size: pageSizeArg,
+    local_times: localTimesArg,
   };
 
   server.registerTool(
@@ -183,7 +212,8 @@ export function registerReportTools(server: McpServer, ctx: AppContext): void {
       title: "Get Netic inbound interactions",
       description:
         "Inbound interactions handled by Netic for one modality: calls, inbound texts, or recapture texts. One row per interaction with phone, date (MM/dd/yyyy HH:mm local), leadStatus, category (e.g. Booked), reason, trade, workType, triagedJobType, leadSource, click ids and UTMs, and ServiceTitan call and campaign ids. " +
-        "Text rows also carry textStatus, stoppedReason, lastActivityAt, and the last Netic, team, and customer message times. " +
+        "Text rows also carry textStatus, stoppedReason, lastActivityAt, the last Netic, team, and customer message times, and the derived handoffTeamReplied (handed_off texts only: true when a team member replied after the handoff, i.e. lastTeamMessageAt is set; Netic leaves transferredTo, transferAnswered, and postTransferTranscript blank on texts). " +
+        "Text conversations include Google LSA message leads (leadSource Google LSA ...) and web-form text-me leads: their customer turns are in the transcript but are not SMS, so netic_get_text_messages has no customer messages for them. A few text rows carry modality \"Call\" from Netic; a warning counts them. phoneNumber is not in the default columns; ask for it in fields. " +
         "include_transcript=ai adds transcript (the AI conversation; Agent:/User: lines on calls); all also adds postTransferTranscript (the team's leg after a live transfer). Transcripts are very large: keep max_rows small (10 to 50), and Netic pages them 100 rows at a time. " +
         "include_summary=true adds callSummary, callSummaryIncludesHumanLeg, and callSummaryUpdatedAt (calls; summaries exist only from about 2026-11-18). " +
         "activity_since (text modalities only) keeps conversations with any message at or after that instant; the date range is then still the creation window, at most 45 days. " +
@@ -204,7 +234,7 @@ export function registerReportTools(server: McpServer, ctx: AppContext): void {
       },
       annotations: READ_ONLY,
     },
-    guarded(async (args) => runReport(ctx, "interactions", args)),
+    guarded(async (args) => runReport(ctx, "interactions", withModality(args))),
   );
 
   server.registerTool(
@@ -214,6 +244,7 @@ export function registerReportTools(server: McpServer, ctx: AppContext): void {
       description:
         "One row per SMS message, sent or received, across Netic text conversations: sent_at, sender, agent_name, customer_phone, assistant_phone, and interaction_id (the inbound text interaction it belongs to). " +
         "sender is customer (the customer wrote it), ai (Netic sent it, including automated and campaign sends), or human_agent (a team member replied; agent_name says who). Test conversations are excluded. " +
+        'Join to a text interaction with where {"interaction_id":"<interaction id>"} from its creation day through its lastActivityAt day: only SMS is here, so Google LSA message conversations (leadSource Google LSA ...) and web-form submissions have no customer messages here, though their transcript shows User turns. ' +
         'Filter with where, e.g. {"sender":"human_agent"}. For counts (e.g. messages by sender and agent_name) use netic_count report=text_messages; for every row use netic_export report=text_messages. ' +
         "start and end are YYYY-MM-DD, both inclusive, in the tenant's local time; they are sent as the half-open window from local midnight of start to local midnight after end. sent_at_or_after and sent_before (ISO 8601 with an offset or Z) replace either bound. " +
         "Auto-pages up to max_rows; the footer shows rows returned of totalRecords and hasMore. The result lists availableColumns and warnings: read warnings before trusting the rows.",
@@ -231,6 +262,7 @@ export function registerReportTools(server: McpServer, ctx: AppContext): void {
         max_rows: maxRowsArg,
         page: pageArg,
         page_size: pageSizeArg,
+        local_times: localTimesArg,
       },
       annotations: READ_ONLY,
     },

@@ -46,9 +46,27 @@ export const snapshotTimeArg = z
   .optional()
   .describe("Utilization only. Time of the snapshot, HH:mm 24-hour, tenant local (MDT for Blue Sky, CDT for the others). Needs snapshot_date.");
 
+/** Accepted spellings: the API's modalities plus "text", the transcript tools' source name, for inbound_text. */
+export const MODALITY_INPUTS = [...MODALITIES, "text"] as const;
+export type ModalityInput = (typeof MODALITY_INPUTS)[number];
+
 export const modalityArg = z
-  .enum(MODALITIES)
-  .describe("call (inbound calls to the AI agent), inbound_text (inbound SMS), or recapture_text (texts that recapture missed calls).");
+  .enum(MODALITY_INPUTS)
+  .describe(
+    "Which interactions (this parameter is modality; there is no source parameter here): call (inbound calls to the AI agent), inbound_text (customers who texted in, including Google LSA message leads and web-form text-me leads; text is accepted as the same), or recapture_text (Netic texting back missed callers and abandoned leads).",
+  );
+
+/** The API modality for a modality argument: text means inbound_text. */
+export function normalizeModality(m: ModalityInput): Modality;
+export function normalizeModality(m: ModalityInput | undefined): Modality | undefined;
+export function normalizeModality(m: ModalityInput | undefined): Modality | undefined {
+  return m === "text" ? "inbound_text" : m;
+}
+
+/** Args with modality normalized (text to inbound_text), for handlers. */
+export function withModality<T extends { modality?: ModalityInput | undefined }>(args: T): Omit<T, "modality"> & { modality?: Modality | undefined } {
+  return { ...args, modality: normalizeModality(args.modality) };
+}
 
 export const reportArg = z
   .enum(REPORTS)

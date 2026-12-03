@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { NeticClient, NeticRequestError } from "../src/client.js";
 import { DateError } from "../src/dates.js";
-import { dayWindow, localMidnight, tenantTimeZone } from "../src/timezone.js";
+import { dayWindow, localMidnight, tenantTimeZone, toLocalInstant } from "../src/timezone.js";
 
 describe("dayWindow", () => {
   it("gives Chicago's 2026-11-01 across the fall-back change: CDT start, CST end", () => {
@@ -92,5 +92,21 @@ describe("tenantTimeZone", () => {
   it("refuses an envelope without a usable timeZone", async () => {
     const { client } = utilizationClient(() => envelope(undefined));
     await expect(tenantTimeZone(client)).rejects.toThrow(/no usable time zone/);
+  });
+});
+
+describe("toLocalInstant", () => {
+  it("rewrites a UTC instant to local wall time with the offset in force", () => {
+    expect(toLocalInstant("2026-12-01T16:48:58.590Z", "America/Denver")).toBe("2026-12-01T09:48:58.590-07:00");
+    expect(toLocalInstant("2026-07-01T12:00:00Z", "America/Chicago")).toBe("2026-07-01T07:00:00-05:00");
+    expect(toLocalInstant("2026-11-01T07:30:00+00:00", "America/Chicago")).toBe("2026-11-01T01:30:00-06:00");
+  });
+
+  it("leaves dates, local times with an offset, and non-strings alone", () => {
+    expect(toLocalInstant("2026-12-01", "America/Chicago")).toBe("2026-12-01");
+    expect(toLocalInstant("2026-12-01T09:48:48.108-07:00", "America/Chicago")).toBe("2026-12-01T09:48:48.108-07:00");
+    expect(toLocalInstant("12/01/2026 09:48", "America/Chicago")).toBe("12/01/2026 09:48");
+    expect(toLocalInstant(42, "America/Chicago")).toBe(42);
+    expect(toLocalInstant(null, "America/Chicago")).toBe(null);
   });
 });
